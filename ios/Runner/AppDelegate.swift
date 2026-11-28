@@ -522,20 +522,20 @@ private final class InoVisionDocumentEngine {
     result: @escaping FlutterResult
   ) {
     guard acquireSlot() else {
-      result(nil)
+      result(["status": "skipped"])
       return
     }
     let expected = bytesPerRow * height
     guard width > 0, height > 0, bytesPerRow >= width * 4, bytes.count >= expected else {
       releaseSlot()
-      result(nil)
+      result(["status": "empty"])
       return
     }
 
     workQueue.async { [weak self] in
       autoreleasepool {
         guard let self = self else {
-          DispatchQueue.main.async { result(nil) }
+          DispatchQueue.main.async { result(["status": "empty"]) }
           return
         }
         defer { self.releaseSlot() }
@@ -547,12 +547,19 @@ private final class InoVisionDocumentEngine {
           bytesPerRow: bytesPerRow,
           maxLongSide: self.frameMaxLongSide
         ) else {
-          DispatchQueue.main.async { result(nil) }
+          DispatchQueue.main.async { result(["status": "empty"]) }
           return
         }
 
+        let bufW = CVPixelBufferGetWidth(buffer)
+        let bufH = CVPixelBufferGetHeight(buffer)
+        let normRot = ((rotation % 360) + 360) % 360
+        let swapped = (normRot == 90 || normRot == 270)
+        let uprightWidth = swapped ? bufH : bufW
+        let uprightHeight = swapped ? bufW : bufH
+
         let metrics = Self.computeFrameQuality(buffer: buffer)
-        let orientation = Self.cgOrientation(fromRotation: rotation)
+        let orientation = Self.cgOrientation(fromRotation: normRot)
         let handler = VNImageRequestHandler(
           cvPixelBuffer: buffer,
           orientation: orientation,
@@ -560,11 +567,21 @@ private final class InoVisionDocumentEngine {
         )
 
         guard let quad = Self.detectDocument(using: handler, strictForLive: true) else {
-          DispatchQueue.main.async { result(nil) }
+          let emptyPayload: [String: Any] = [
+            "status": "empty",
+            "sharpness": metrics.sharpness,
+            "brightness": metrics.brightness,
+            "frameWidth": uprightWidth,
+            "frameHeight": uprightHeight,
+            "rotation": normRot,
+            "source": "segmentation",
+          ]
+          DispatchQueue.main.async { result(emptyPayload) }
           return
         }
 
         let payload: [String: Any] = [
+          "status": "detected",
           "topLeftX": Double(quad.tl.x),
           "topLeftY": Double(quad.tl.y),
           "topRightX": Double(quad.tr.x),
@@ -576,6 +593,9 @@ private final class InoVisionDocumentEngine {
           "confidence": quad.confidence,
           "sharpness": metrics.sharpness,
           "brightness": metrics.brightness,
+          "frameWidth": uprightWidth,
+          "frameHeight": uprightHeight,
+          "rotation": normRot,
           "source": quad.source,
         ]
         DispatchQueue.main.async { result(payload) }
@@ -714,11 +734,18 @@ private final class InoVisionDocumentEngine {
           return quad
         }
       } catch {
-        // Fall through to strict rectangle detection.
+        if strictForLive { return nil }
+      }
+      // On iOS 15+ live preview, never fall back to generic geometric rectangle
+      // detection when semantic document segmentation found no paper (prevents
+      // false locks on laptop screens, keyboards, and desks).
+      if strictForLive {
+        return nil
       }
     }
 
-    // 2) Secondary: strict rectangle detection for high-contrast cards/IDs.
+    // 2) Compatibility / still-capture fallback: strict rectangle detection for
+    //    pre-iOS 15 devices and explicit manual full-resolution still recovery.
     let rectRequest = VNDetectRectanglesRequest()
     rectRequest.minimumConfidence = strictForLive ? 0.72 : 0.62
     rectRequest.minimumSize = strictForLive ? 0.18 : 0.14

@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:developer' as developer;
 import 'dart:io';
+import 'package:flutter/foundation.dart' show visibleForTesting;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
@@ -145,6 +146,35 @@ class AddDocumentScreen extends StatefulWidget {
   /// Local path of the captured/imported image, uploaded to Storage on save.
   final String? initialFilePath;
 
+  /// Resolves the upload path for [pages]:
+  /// - Single-page (< 2 pages): always returns [localFilePath] (preserving the
+  ///   existing JPEG upload contract for single-page scans & images).
+  /// - Multi-page (>= 2 pages): reuses [prebuiltPdfPath] when it exists and is
+  ///   non-empty; otherwise delegates to [buildPdf].
+  @visibleForTesting
+  static Future<String?> resolveUploadPathForPages({
+    required List<String> pages,
+    required String? localFilePath,
+    required String? prebuiltPdfPath,
+    Future<String> Function(List<String> pages)? buildPdf,
+  }) async {
+    if (pages.length < 2) {
+      return localFilePath;
+    }
+    if (prebuiltPdfPath != null) {
+      final prebuilt = File(prebuiltPdfPath);
+      if (await prebuilt.exists() && await prebuilt.length() > 0) {
+        developer.log(
+          '[perf.upload] stage=pdf_generation reused=true pages=${pages.length} ms=0',
+          name: 'perf.upload',
+        );
+        return prebuiltPdfPath;
+      }
+    }
+    final builder = buildPdf ?? ScanPdfService.instance.buildPdf;
+    return builder(pages);
+  }
+
   /// Ordered paths of captured pages for multi-page documents.
   final List<String>? initialPages;
 
@@ -167,6 +197,9 @@ class _AddDocumentScreenState extends State<AddDocumentScreen> {
 
   String? _tempFileName;
   String? _localFilePath; // real on-device file to upload to Storage
+  /// Already-assembled PDF path (e.g. from ScannerScreen) reused on Save as
+  /// long as the page list has not been modified (added/removed/replaced).
+  String? _prebuiltPdfPath;
 
   /// Pages 2..N of a multi-page document, in order.
   ///
@@ -197,6 +230,7 @@ class _AddDocumentScreenState extends State<AddDocumentScreen> {
   String? _docTypeKey;
 
   bool _saving = false;
+  bool _consenting = false; // prevents double-tap race before consent resolves
   bool _capturing = false; // true while the camera/gallery picker is open
   bool _protect = false; // require biometrics to open this document
 
@@ -207,6 +241,11 @@ class _AddDocumentScreenState extends State<AddDocumentScreen> {
     if (widget.initialPages != null && widget.initialPages!.isNotEmpty) {
       _localFilePath = widget.initialPages!.first;
       _extraPages.addAll(widget.initialPages!.skip(1));
+      if (widget.initialPages!.length >= 2 &&
+          widget.initialFilePath != null &&
+          widget.initialFilePath!.toLowerCase().endsWith('.pdf')) {
+        _prebuiltPdfPath = widget.initialFilePath;
+      }
     } else {
       _localFilePath = widget.initialFilePath;
     }
@@ -334,12 +373,21 @@ class _AddDocumentScreenState extends State<AddDocumentScreen> {
         if (finalPath == null || !mounted) return;
         setState(() {
           _source = source;
-          _localFilePath = finalPath;
-          _tempFileName = finalPath!.split(RegExp(r'[\\/]')).last;
-          _extraPages.clear();
-          if (scannedPages != null && scannedPages!.length > 1) {
-            _extraPages.addAll(scannedPages!.skip(1));
+          if (scannedPages != null && scannedPages!.isNotEmpty) {
+            _localFilePath = scannedPages!.first;
+            _extraPages
+              ..clear()
+              ..addAll(scannedPages!.skip(1));
+            _prebuiltPdfPath = (scannedPages!.length >= 2 &&
+                    finalPath!.toLowerCase().endsWith('.pdf'))
+                ? finalPath
+                : null;
+          } else {
+            _localFilePath = finalPath;
+            _extraPages.clear();
+            _prebuiltPdfPath = null;
           }
+          _tempFileName = (_localFilePath ?? finalPath!).split(RegExp(r'[\\/]')).last;
         });
         return;
       } else {
@@ -364,6 +412,7 @@ class _AddDocumentScreenState extends State<AddDocumentScreen> {
         setState(() {
           _source = source;
           _localFilePath = croppedPages.first;
+          _prebuiltPdfPath = null;
           _tempFileName = croppedPages.first.split(RegExp(r'[\\/]')).last;
           _extraPages
             ..clear()
@@ -396,6 +445,8 @@ class _AddDocumentScreenState extends State<AddDocumentScreen> {
       setState(() {
         _source = _DocSource.pdf;
         _localFilePath = picked.path;
+        _prebuiltPdfPath = null;
+        _extraPages.clear();
         _tempFileName = picked.name;
         if (_nameController.text.trim().isEmpty) {
           _nameController.text = _stripExtension(picked.name);
@@ -443,6 +494,7 @@ class _AddDocumentScreenState extends State<AddDocumentScreen> {
       _source = null;
       _tempFileName = null;
       _localFilePath = null;
+      _prebuiltPdfPath = null;
       _extraPages.clear();
     });
   }
@@ -507,7 +559,10 @@ class _AddDocumentScreenState extends State<AddDocumentScreen> {
         }
       }
       if (added.isEmpty || !mounted) return;
-      setState(() => _extraPages.addAll(added));
+      setState(() {
+        _prebuiltPdfPath = null;
+        _extraPages.addAll(added);
+      });
     } catch (e) {
       if (!mounted) return;
       _toast(
@@ -535,6 +590,7 @@ class _AddDocumentScreenState extends State<AddDocumentScreen> {
     setState(() {
       final next = [...pages]..removeAt(index);
       _localFilePath = next.first;
+      _prebuiltPdfPath = null;
       _tempFileName = next.first.split(RegExp(r'[\\/]')).last;
       _extraPages
         ..clear()
@@ -544,15 +600,21 @@ class _AddDocumentScreenState extends State<AddDocumentScreen> {
 
   /// The single file this document uploads as.
   ///
-  /// One page uploads as itself - unchanged from before multi-page existed. Two
-  /// or more are assembled into one pdf, which is what makes them a document
-  /// rather than a pile of images: the row carries one file, the viewer pages
-  /// through it, and sharing sends one attachment.
+  /// One page uploads as itself (JPEG for scans/images, PDF for picked PDFs) -
+  /// preserving the existing single-page contract. Two or more pages reuse a
+  /// valid prebuilt PDF when unchanged, or assemble into one PDF when modified.
   Future<String?> _resolveUploadPath() async {
     final pages = _allPages;
-    if (pages.length < 2) return _localFilePath;
     try {
-      return await ScanPdfService.instance.buildPdf(pages);
+      final resolved = await AddDocumentScreen.resolveUploadPathForPages(
+        pages: pages,
+        localFilePath: _localFilePath,
+        prebuiltPdfPath: _prebuiltPdfPath,
+      );
+      if (pages.length >= 2 && resolved != null) {
+        _prebuiltPdfPath = resolved;
+      }
+      return resolved;
     } catch (e) {
       // Assembly failing must not cost the user the save. Fall back to page 1,
       // exactly as the scan flow does — a document with its first page beats a
@@ -617,7 +679,7 @@ class _AddDocumentScreenState extends State<AddDocumentScreen> {
   }
 
   Future<void> _save() async {
-    if (_saving) return;
+    if (_saving || _consenting) return;
     if (!_formKey.currentState!.validate()) return;
     if (_wallet == null) {
       _toast(AppLocalizations.of(context).t('pleaseChooseWallet'), error: true);
@@ -657,16 +719,21 @@ class _AddDocumentScreenState extends State<AddDocumentScreen> {
     FocusScope.of(context).unfocus();
 
     // The consent gate: nothing is uploaded or stored until the user agrees.
-    // Localized: the fragment is spliced into a full sentence inside the
-    // sheet, so an English literal here would produce mixed-language copy.
-    if (!await showDataConsentSheet(
-      context,
-      what: AppLocalizations.of(context).t('thisDocument'),
-    )) {
-      return;
+    // Guarded by `_consenting` so rapid double-taps on Save cannot open
+    // multiple consent sheets or trigger duplicate uploads.
+    _consenting = true;
+    final bool agreed;
+    try {
+      agreed = await showDataConsentSheet(
+        context,
+        what: AppLocalizations.of(context).t('thisDocument'),
+      );
+    } finally {
+      _consenting = false;
     }
-    if (!mounted) return;
+    if (!agreed || !mounted) return;
     setState(() => _saving = true);
+    final totalSw = Stopwatch()..start();
 
     try {
       // 1) Upload the actual file to Storage (if we have one), getting back its
@@ -737,6 +804,8 @@ class _AddDocumentScreenState extends State<AddDocumentScreen> {
         doctorName: _wallet == 'Health Wallet' ? _doctorController.text.trim() : null,
       );
 
+      final postSaveSw = Stopwatch()..start();
+
       // 2b) If the user asked to protect it, store the secure biometric flag
       //     for this document (by its real DB id).
       if (_protect) {
@@ -753,9 +822,9 @@ class _AddDocumentScreenState extends State<AddDocumentScreen> {
           id: doc.id,
           name: doc.name,
           category: doc.category ?? 'Other',
-          // A multi-page attachment ships as a pdf whatever it was captured
-          // from, so the row's glyph has to say so.
-          icon: _allPages.length > 1
+          // Match the wallet icon strictly to the actual uploaded file format.
+          icon: (_allPages.length > 1 ||
+                  (doc.filePath?.toLowerCase().endsWith('.pdf') ?? false))
               ? Icons.picture_as_pdf_rounded
               : switch (_source) {
                   _DocSource.image => Icons.image_rounded,
@@ -795,6 +864,17 @@ class _AddDocumentScreenState extends State<AddDocumentScreen> {
           debugPrint('expiry reminder not saved: $err');
         }
       }
+
+      postSaveSw.stop();
+      totalSw.stop();
+      developer.log(
+        '[perf.upload] stage=post_save protected=$_protect hasExpiry=${_expiry != null} ms=${postSaveSw.elapsedMilliseconds}',
+        name: 'perf.upload',
+      );
+      developer.log(
+        '[perf.upload] stage=total_upload source=${_source?.name ?? 'unknown'} pages=${_allPages.length} ms=${totalSw.elapsedMilliseconds}',
+        name: 'perf.upload',
+      );
 
       if (!mounted) return;
 

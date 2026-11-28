@@ -7,11 +7,11 @@ import 'package:google_fonts/google_fonts.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 
 import '../../models/user_profile.dart';
-import '../../repositories/user_repository.dart';
 import '../../services/app_preload.dart';
 import '../../services/app_settings.dart';
 import '../../services/connectivity_service.dart';
 import '../../services/guest_mode.dart';
+import '../../services/startup_profile_loader.dart';
 import '../../theme/app_theme.dart';
 import '../../theme/theme_controller.dart';
 import '../../theme/theme_style.dart';
@@ -19,7 +19,6 @@ import '../../services/auth_service.dart';
 import '../auth/complete_profile_screen.dart';
 import '../auth/google_terms_consent_screen.dart';
 import '../auth/login_screen.dart';
-import '../../services/signup_identity_flow.dart';
 import '../auth/mfa_challenge_screen.dart';
 import '../documents/offline_documents_screen.dart';
 import '../onboarding/onboarding_screen.dart';
@@ -51,7 +50,35 @@ SignedInProfileRoute signedInProfileRoute({
 ///   • returning + signed-in → shell
 ///   • returning + signed-out → [LoginScreen]
 class SplashScreen extends StatefulWidget {
-  const SplashScreen({super.key});
+  const SplashScreen({
+    super.key,
+    this.profileLoader,
+    this.checkOnline,
+    this.hasAcceptedTerms,
+    this.needsMfaChallenge,
+    this.onNavigateToShell,
+    this.onNavigateToLogin,
+    this.onNavigateToCompleteProfile,
+    this.onNavigateToPendingSecondFactor,
+  });
+
+  /// Injectable startup profile loader for deterministic unit/widget testing.
+  final StartupProfileLoader? profileLoader;
+
+  /// Optional connectivity check override for tests.
+  final Future<bool> Function()? checkOnline;
+
+  /// Optional terms-acceptance override for tests.
+  final bool Function()? hasAcceptedTerms;
+
+  /// Optional MFA check override for tests.
+  final Future<bool> Function()? needsMfaChallenge;
+
+  /// Optional navigation test hooks (production uses the built-in routes).
+  final void Function(UserProfile profile)? onNavigateToShell;
+  final VoidCallback? onNavigateToLogin;
+  final VoidCallback? onNavigateToCompleteProfile;
+  final VoidCallback? onNavigateToPendingSecondFactor;
 
   @override
   State<SplashScreen> createState() => _SplashScreenState();
@@ -78,7 +105,14 @@ class _SplashScreenState extends State<SplashScreen>
   bool _profileLookupFailed = false;
   bool _profileConfirmedMissing = false;
   bool _showProfileRetry = false;
+  bool _retryingProfile = false;
   bool _resumeSecondFactor = false;
+  bool _sessionInvalid = false;
+  StartupProfileStatus? _lastProfileStatus;
+  int _startupGeneration = 0;
+
+  StartupProfileLoader get _loader =>
+      widget.profileLoader ?? StartupProfileLoader.instance;
 
   /// Flat silhouette used as the clay-3D mask (same shape as before).
   static const _shieldMask = 'assets/splash/splash_shield_blank.png';
@@ -154,19 +188,24 @@ class _SplashScreenState extends State<SplashScreen>
 
     // Is there internet? Started here, in parallel with everything else, so
     // that by the time [_continue] needs the answer it is already in hand.
-    // Asking at the end instead would stack a DNS timeout on top of the
-    // warm-up's own timeouts - the offline launch this decides would be the
-    // slowest launch in the app.
-    _online = ConnectivityService.instance
-        .checkOnline(timeout: const Duration(milliseconds: 2000))
-        .catchError((Object _) => false);
+    _online = _probeOnline();
 
-    // Load the user's whole working set behind the animation. Deferred one
-    // frame because `createLocalImageConfiguration` (inside [AppPreload]) reads
-    // inherited widgets, which are not resolvable from initState.
+    // Resolve the persisted session and profile behind the brand animation.
+    // Deferred one frame so inherited widgets are available for AppPreload.
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (mounted) _startup = _prepare();
+      if (mounted) {
+        final gen = ++_startupGeneration;
+        _profileFuture = _loadProfile(generation: gen, isRetry: false);
+      }
     });
+  }
+
+  Future<bool> _probeOnline() {
+    final future = widget.checkOnline != null
+        ? widget.checkOnline!()
+        : ConnectivityService.instance
+            .checkOnline(timeout: const Duration(milliseconds: 2000));
+    return future.catchError((Object _) => false);
   }
 
   Animation<double> _phase(double begin, double end, Curve curve) {
@@ -180,45 +219,67 @@ class _SplashScreenState extends State<SplashScreen>
 
   void _onStatusChanged(AnimationStatus status) {
     if (status == AnimationStatus.completed) {
-      _beginExit();
+      unawaited(_beginExit());
     }
   }
 
-  /// Resolving who is signed in AND warming their data — started the moment
-  /// the splash mounts so it runs *underneath* the brand animation instead of
-  /// after it. See [_prepare].
-  Future<void>? _startup;
+  /// Mandatory session restore + profile lookup — NEVER cut short at 1.5s.
+  Future<StartupProfileResult>? _profileFuture;
 
-  /// The signed-in profile, resolved by [_prepare]. Null means "show Login".
+  /// Optional data/art warm-up — strictly bounded by [AppPreload.splashBudget].
+  Future<void>? _warmFuture;
+
+  /// The signed-in profile, resolved by [_loadProfile]. Null means signed out
+  /// or unresolved.
   UserProfile? _profile;
 
-  /// Whether the device has internet, started in `initState` so the answer is
-  /// ready by the time [_continue] picks a destination.
+  /// Whether the latest startup lookup observed an active saved session.
+  bool _hasActiveSession = false;
+
+  /// Whether the device has internet, started in `initState` and refreshed on
+  /// manual retry so reconnecting never requires restarting the app.
   Future<bool>? _online;
 
-  /// Everything the app needs before the first real screen can paint:
-  /// the user's profile, and — via [AppPreload] — every store, read model and
-  /// piece of Home art the shell reads from.
+  /// Retries profile loading cleanly without restarting the app.
   ///
-  /// Never throws. Anything that fails here degrades to the old behaviour:
-  /// the destination screen loads it itself.
+  /// Guards against double-taps, restores the splash shield if it had faded,
+  /// refreshes connectivity, and uses single-flight session/profile loading.
   Future<void> _retryProfileLookup() async {
-    setState(() => _showProfileRetry = false);
+    if (_retryingProfile || _navigated || !mounted) return;
+    final gen = ++_startupGeneration;
+    // Keep the INO shield visible while retrying — never show a blank screen.
+    if (_exit.value != 0.0) {
+      _exit.reset();
+    }
+    setState(() {
+      _showProfileRetry = false;
+      _retryingProfile = true;
+    });
+    _exiting = false;
     _profileLookupFailed = false;
     _profileConfirmedMissing = false;
     _resumeSecondFactor = false;
+    _sessionInvalid = false;
+    _lastProfileStatus = null;
     _profile = null;
-    _startup = _prepare();
+    _online = _probeOnline();
+
+    _profileFuture = _loadProfile(generation: gen, isRetry: true);
     try {
-      await _startup;
+      await _profileFuture;
     } catch (_) {}
-    if (!mounted) return;
-    _exiting = false;
-    _navigated = false;
-    await _beginExit();
+    if (!mounted || gen != _startupGeneration || _navigated) return;
+    if (mounted) {
+      setState(() => _retryingProfile = false);
+    }
+    await _beginExit(generation: gen);
   }
 
   void _openFinishProfile() {
+    if (widget.onNavigateToCompleteProfile != null) {
+      widget.onNavigateToCompleteProfile!();
+      return;
+    }
     final session = Supabase.instance.client.auth.currentSession;
     if (session == null) {
       _goToGuestShellFade();
@@ -242,113 +303,192 @@ class _SplashScreenState extends State<SplashScreen>
     ));
   }
 
-  Future<void> _prepare() async {
-    // Kicked off first so the asset decodes and the document fetch overlap the
-    // profile round-trip below rather than queueing behind it. Swallowing
-    // errors here, rather than at the `await` below, matters twice over: the
-    // early return for first-run onboarding would otherwise leave an unhandled
-    // error on a future nobody awaits, and a warm-up that failed must never be
-    // able to throw out of [_beginExit] and strand the app on the splash.
-    final warm = AppPreload.instance
-        .warmUp(context: context)
-        .catchError((Object _) {});
-
-    _profileLookupFailed = false;
-    _profileConfirmedMissing = false;
-    _resumeSecondFactor = false;
-    try {
-      final session = Supabase.instance.client.auth.currentSession;
-      if (session != null) {
-        final cached = await UserRepository.instance.getCachedProfile(
-          session.user.id,
-        );
-        try {
-          final fresh = await UserRepository.instance.getProfileByAuthId(
-            session.user.id,
-          );
-          // A successful empty read is the only signal that the row is
-          // missing. The repository drops that account's cache in that case,
-          // so a stale snapshot cannot open the shell.
-          if (fresh == null) {
-            _profile = null;
-            final user = session.user;
-            final meta = user.userMetadata ?? {};
-            final email =
-                ((meta['email'] as String?) ?? user.email ?? '').trim();
-            final rawPhone =
-                ((meta['phone'] as String?) ?? user.phone ?? '').trim();
-            final phone = DualSignupCoordinator.phoneTarget(rawPhone);
-            _resumeSecondFactor = secondFactorStillNeeded(
-              emailConfirmed: user.emailConfirmedAt != null,
-              phoneConfirmed: user.phoneConfirmedAt != null,
-              email: email,
-              phone: phone.isEmpty ? rawPhone : phone,
-            );
-            if (!_resumeSecondFactor) _profileConfirmedMissing = true;
-          } else {
-            _profile = fresh;
-          }
-        } catch (_) {
-          if (cached != null) {
-            _profile = cached;
-            logAuthEvent('splash profile refresh failed; cache kept');
-          } else {
-            rethrow;
-          }
-        }
-      }
-    } catch (_) {
-      _profileLookupFailed = true;
-      _profileConfirmedMissing = false;
-      logAuthEvent('splash profile lookup failed');
+  void _openLoginRecovery() {
+    if (widget.onNavigateToLogin != null) {
+      widget.onNavigateToLogin!();
+      return;
     }
-
-    await warm;
+    _replace(const LoginScreen());
   }
 
-  Future<void> _beginExit() async {
+  /// Resolves the saved session and fetches the authenticated user's profile
+  /// BEFORE launching optional [AppPreload] queries, so an expired JWT is
+  /// refreshed first and the profile query never competes with 15 warm-up calls.
+  Future<StartupProfileResult> _loadProfile({
+    required int generation,
+    required bool isRetry,
+  }) async {
+    StartupProfileResult result;
+    try {
+      result = await _loader.load(isRetry: isRetry);
+    } catch (_) {
+      result = const StartupProfileResult(
+        status: StartupProfileStatus.networkError,
+      );
+    }
+
+    if (!mounted || generation != _startupGeneration || _navigated) {
+      return result;
+    }
+
+    _lastProfileStatus = result.status;
+    _hasActiveSession = result.status != StartupProfileStatus.signedOut &&
+        result.status != StartupProfileStatus.sessionInvalid;
+
+    switch (result.status) {
+      case StartupProfileStatus.signedOut:
+        _profile = null;
+        _profileLookupFailed = false;
+        _profileConfirmedMissing = false;
+        _resumeSecondFactor = false;
+        _sessionInvalid = false;
+        _startWarmUpIfSafe();
+        break;
+      case StartupProfileStatus.loaded:
+        _profile = result.profile;
+        _profileLookupFailed = false;
+        _profileConfirmedMissing = false;
+        _resumeSecondFactor = false;
+        _sessionInvalid = false;
+        _startWarmUpIfSafe();
+        break;
+      case StartupProfileStatus.missingProfile:
+        _profile = null;
+        _profileLookupFailed = false;
+        _profileConfirmedMissing = true;
+        _resumeSecondFactor = false;
+        _sessionInvalid = false;
+        break;
+      case StartupProfileStatus.pendingSecondFactor:
+        _profile = null;
+        _profileLookupFailed = false;
+        _profileConfirmedMissing = false;
+        _resumeSecondFactor = true;
+        _sessionInvalid = false;
+        break;
+      case StartupProfileStatus.sessionInvalid:
+        _profile = null;
+        _profileLookupFailed = false;
+        _profileConfirmedMissing = false;
+        _resumeSecondFactor = false;
+        _sessionInvalid = true;
+        break;
+      case StartupProfileStatus.networkError:
+      case StartupProfileStatus.timeout:
+      case StartupProfileStatus.permissionDenied:
+        _profile = null;
+        _profileLookupFailed = true;
+        _profileConfirmedMissing = false;
+        _resumeSecondFactor = false;
+        _sessionInvalid = false;
+        break;
+    }
+    return result;
+  }
+
+  void _startWarmUpIfSafe() {
+    if (!mounted || widget.profileLoader != null) return;
+    _warmFuture ??= AppPreload.instance
+        .warmUp(context: context)
+        .catchError((Object _) {});
+  }
+
+  Future<void> _beginExit({int? generation}) async {
     if (_exiting || _navigated || !mounted) return;
+    final activeGen = generation ?? _startupGeneration;
     _exiting = true;
 
-    // Hold the finished mark on screen until the user's data is warm, so the
-    // shell opens fully populated instead of opening onto skeletons. Capped:
-    // a slow network must never turn into a stuck splash, and everything
-    // still in flight keeps going and lands in the caches anyway.
-    await (_startup ?? Future<void>.value())
-        .timeout(AppPreload.splashBudget, onTimeout: () {});
-    if (!mounted) return;
+    // Ensure profile resolution has started and ALWAYS wait for it to finish
+    // (bounded by NetGuard timeouts). Never cut off an in-flight profile query
+    // at AppPreload.splashBudget (1.5s) — doing so previously faded the shield
+    // to opacity 0 and stranded signed-in users on a blank retry screen.
+    _profileFuture ??= _loadProfile(generation: activeGen, isRetry: false);
+    await _profileFuture;
+    if (!mounted || activeGen != _startupGeneration || _navigated) {
+      _exiting = false;
+      return;
+    }
 
     if (_profileLookupFailed) {
+      if (_exit.value != 0.0) {
+        _exit.reset();
+      }
       _exiting = false;
-      setState(() => _showProfileRetry = true);
+      setState(() {
+        _retryingProfile = false;
+        _showProfileRetry = true;
+      });
+      return;
+    }
+
+    // Optional warm-up gets at most AppPreload.splashBudget so slow preload
+    // never blocks entering Home.
+    final warm = _warmFuture;
+    if (warm != null) {
+      await warm.timeout(AppPreload.splashBudget, onTimeout: () {});
+    }
+    if (!mounted || activeGen != _startupGeneration || _navigated) {
+      _exiting = false;
       return;
     }
 
     await _exit.forward();
-    if (!mounted) return;
+    if (!mounted || activeGen != _startupGeneration || _navigated) {
+      _exiting = false;
+      return;
+    }
     await _continue();
+  }
+
+  bool _resolveHasSession() {
+    if (widget.profileLoader != null) {
+      return _hasActiveSession;
+    }
+    try {
+      return Supabase.instance.client.auth.currentSession != null;
+    } catch (_) {
+      return _hasActiveSession;
+    }
+  }
+
+  bool _hasAcceptedTerms() {
+    if (widget.hasAcceptedTerms != null) {
+      return widget.hasAcceptedTerms!();
+    }
+    return AuthService.instance.hasAcceptedTerms;
+  }
+
+  Future<bool> _needsMfaChallenge() {
+    if (widget.needsMfaChallenge != null) {
+      return widget.needsMfaChallenge!();
+    }
+    return TwoFactorService.instance.needsMfaChallenge();
   }
 
   Future<void> _continue() async {
     if (_navigated || !mounted) return;
     _navigated = true;
 
+    if (_sessionInvalid) {
+      _openLoginRecovery();
+      return;
+    }
+
     final isOnline = await (_online ?? Future<bool>.value(true));
     if (!mounted) return;
 
     final profile = _profile;
-    bool hasSession = false;
-    try {
-      hasSession = Supabase.instance.client.auth.currentSession != null;
-    } catch (_) {
-      hasSession = false;
-    }
+    final hasSession = _resolveHasSession();
 
     if (hasSession &&
         _resumeSecondFactor &&
         profile == null &&
         !_profileLookupFailed) {
-      _replace(const PendingSecondVerificationScreen());
+      if (widget.onNavigateToPendingSecondFactor != null) {
+        widget.onNavigateToPendingSecondFactor!();
+      } else {
+        _replace(const PendingSecondVerificationScreen());
+      }
       return;
     }
 
@@ -363,15 +503,24 @@ class _SplashScreenState extends State<SplashScreen>
       return;
     }
     if (signedInRoute == SignedInProfileRoute.retry) {
+      // Restore the splash shield so retry UI never appears on a blank screen.
+      if (_exit.value != 0.0) {
+        _exit.reset();
+      }
       _exiting = false;
       _navigated = false;
-      if (mounted) setState(() => _showProfileRetry = true);
+      if (mounted) {
+        setState(() {
+          _retryingProfile = false;
+          _showProfileRetry = true;
+        });
+      }
       return;
     }
 
     // SECURITY FIX: Never open offline library if user is signed out, no valid session exists, or terms not accepted.
     if (!isOnline) {
-      if (!hasSession || profile == null || !AuthService.instance.hasAcceptedTerms) {
+      if (!hasSession || profile == null || !_hasAcceptedTerms()) {
         _goToGuestShellFade();
         return;
       }
@@ -392,7 +541,8 @@ class _SplashScreenState extends State<SplashScreen>
 
     if (profile != null) {
       // SECURITY FIX: Enforce MFA check on cold start to prevent AAL1 bypass via force-close.
-      if (await TwoFactorService.instance.needsMfaChallenge()) {
+      if (await _needsMfaChallenge()) {
+        if (!mounted) return;
         _replace(
           MfaChallengeScreen(
             authUserId: profile.authUserId,
@@ -404,7 +554,7 @@ class _SplashScreenState extends State<SplashScreen>
       }
 
       // SECURITY FIX: Enforce Terms & Privacy consent on cold start / session restore / relaunch
-      if (!AuthService.instance.hasAcceptedTerms) {
+      if (!_hasAcceptedTerms()) {
         _replace(
           GoogleTermsConsentScreen(
             onConsentGiven: () {
@@ -426,6 +576,15 @@ class _SplashScreenState extends State<SplashScreen>
     }
 
     _goToGuestShellFade();
+  }
+
+  String get _retryMessage {
+    if (_lastProfileStatus == StartupProfileStatus.permissionDenied) {
+      return "We couldn't access your profile right now. Your sign-in is saved. "
+          'Please try again.';
+    }
+    return "We couldn't load your profile. Your sign-in is saved. "
+        'Check your connection and try again.';
   }
 
   Route<void> _fadeRoute(Widget page) {
@@ -465,7 +624,12 @@ class _SplashScreenState extends State<SplashScreen>
 
   /// Soft fade into shell (avoids [goToShell]'s abrupt MaterialPageRoute slide).
   void _goToShellFade(UserProfile profile) {
+    logAuthEvent('navigation.home');
     GuestMode.active = false;
+    if (widget.onNavigateToShell != null) {
+      widget.onNavigateToShell!(profile);
+      return;
+    }
     Navigator.of(context).pushAndRemoveUntil(
       _fadeRoute(
         MainShell(
@@ -480,6 +644,7 @@ class _SplashScreenState extends State<SplashScreen>
 
   @override
   void dispose() {
+    _startupGeneration++;
     _c.dispose();
     _float.dispose();
     _exit.dispose();
@@ -527,8 +692,7 @@ class _SplashScreenState extends State<SplashScreen>
                   mainAxisSize: MainAxisSize.min,
                   children: [
                     Text(
-                      "We couldn't load your profile. Your sign-in is saved. "
-                      'Check your connection and try again.',
+                      _retryMessage,
                       textAlign: TextAlign.center,
                       style: TextStyle(
                         color: palette.textSecondary,
@@ -540,8 +704,11 @@ class _SplashScreenState extends State<SplashScreen>
                     SizedBox(
                       width: double.infinity,
                       child: FilledButton(
-                        onPressed: _retryProfileLookup,
-                        child: const Text('Try again'),
+                        onPressed:
+                            _retryingProfile ? null : _retryProfileLookup,
+                        child: Text(
+                          _retryingProfile ? 'Retrying…' : 'Try again',
+                        ),
                       ),
                     ),
                   ],

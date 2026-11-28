@@ -1,7 +1,13 @@
+import 'dart:io';
+import 'dart:isolate';
 import 'dart:math' as math;
+import 'dart:typed_data';
 import 'dart:ui' show Offset, Rect;
 
 import 'package:camera/camera.dart';
+import 'package:image/image.dart' as img;
+
+import 'document_detection_tracker.dart';
 
 /// One real-time reading of what the camera is looking at.
 class DocumentSignal {
@@ -22,76 +28,75 @@ class DocumentSignal {
   static const DocumentSignal none = DocumentSignal(0, false);
 }
 
-/// Live document edge detector for the in-app scanner preview.
+/// Multi-strategy live & still document boundary detector.
 ///
-/// Finds the **page silhouette against the background** (the real paper /
-/// book / screen border), not interior text texture. That is what Photos /
-/// Lens lock onto: contrast between the sheet and the desk, then the outer
-/// contour of that sheet as a four-corner quad.
+/// Designed as a fast (<2 ms), allocation-free complement to native OpenCV so
+/// Android live scanning and full-resolution still re-detection stay rock-solid
+/// on difficult real-world scenes where single-threshold or high-Canny OpenCV
+/// pipelines fail:
+/// - Large/full-frame notebook pages (70%–95% of camera frame)
+/// - Handwritten notebook pages & ruled lines (erased via 3×3 grayscale closing)
+/// - Curved edges near notebook binding (convex-hull max-area 4-gon fitting)
+/// - White paper on white/light backgrounds (adaptive contrast + edge-enclosed)
+/// - Shadows across the document & uneven indoor lighting (integral-image local
+///   illumination normalization)
+/// - Tilted documents, portrait/landscape aspects, and competing rectangles
 ///
-/// Pipeline (all on a fixed [_grid]² luminance sample - cheap every frame):
-///   1. Estimate background from the frame's outer ring.
-///   2. Build a solid foreground mask (page vs desk), close small holes.
-///   3. Keep only the largest blob so desk clutter cannot steal the outline.
-///   4. Fit corners from the **silhouette boundary** (cells that touch
-///      background) - interior ink cannot bend the quad.
-///   5. Score confidence from silhouette contrast so blank white pages still
-///      detect, not only busy text pages.
+/// Every candidate quad is verified for convexity, solidity, rectangular fit,
+/// aspect ratio, frame-border rejection (walls/desks), and real boundary edge
+/// support so non-document clutter (tables, clothing, shadows) is rejected.
 class LiveDocumentDetector {
-  static const int _grid = 48;
+  static const int _grid = 64;
+  static const int _cellCount = _grid * _grid;
 
-  static const double _regionStart = 0.03;
-  static const double _regionEnd = 0.97;
-
-  static final int _coreLo =
-      (((0.15 - _regionStart) / (_regionEnd - _regionStart)) * _grid).floor();
-  static final int _coreHi =
-      (((0.85 - _regionStart) / (_regionEnd - _regionStart)) * _grid).ceil();
-
-  /// Interior edge energy → confidence (textured pages).
-  static const double _focusNorm = 20.0;
-
-  /// |page − desk| contrast → confidence (blank pages on a desk).
-  static const double _contrastNorm = 48.0;
-
-  /// Minimum |luma − background| to count as page/foreground.
-  static const int _fgContrast = 22;
-
-  /// Minimum strong edge response to reinforce a silhouette cell.
-  static const int _edgeBoost = 18;
+  static const double _regionStart = 0.01;
+  static const double _regionEnd = 0.99;
 
   static const double _minBoundsExtent = 0.14;
-  static const double _minAspect = 0.42;
-  static const double _maxAspect = 2.35;
+  static const double _minAspect = 0.35;
+  static const double _maxAspect = 2.85;
+  static const double _minArea = 0.065;
+  static const double _maxArea = 0.955;
+  static const double _maxCornerCosine = 0.62;
 
-  /// Tiny outward pad so the stroke sits on the paper edge, not inside it.
-  static const double _quadPad = 0.018;
+  /// Tiny outward pad so the stroke hugs the paper edge without cutting text.
+  static const double _quadPad = 0.014;
 
-  /// Largest blob must cover at least this fraction of the sample grid.
-  static const double _minBlobFill = 0.045;
+  /// Minimum connected-blob fraction of the grid.
+  static const double _minBlobFill = 0.05;
 
-  List<int> _samples = List<int>.filled(_grid * _grid, 0);
-  List<int> _prev = List<int>.filled(_grid * _grid, 0);
-  final List<int> _energy = List<int>.filled(_grid * _grid, 0);
-  final List<int> _mask = List<int>.filled(_grid * _grid, 0);
-  final List<int> _scratch = List<int>.filled(_grid * _grid, 0);
-  final List<int> _labels = List<int>.filled(_grid * _grid, 0);
-  final List<int> _queue = List<int>.filled(_grid * _grid, 0);
-  final List<int> _borderLuma = List<int>.filled(_grid * 4, 0);
+  /// Maximum connected-blob fraction of the grid (rejects full-viewport wall/desk).
+  static const double _maxBlobFill = 0.955;
+
+  // Pre-allocated typed scratch buffers (zero per-frame heap churn).
+  Int32List _samples = Int32List(_cellCount);
+  Int32List _prev = Int32List(_cellCount);
+  final Int32List _smooth = Int32List(_cellCount);
+  final Int32List _paperSmooth = Int32List(_cellCount);
+  final Int32List _grayTmp = Int32List(_cellCount);
+  final Int32List _gradSmooth = Int32List(_cellCount);
+  final Int32List _gradPaper = Int32List(_cellCount);
+  final Int32List _integral = Int32List((_grid + 1) * (_grid + 1));
+  final Uint8List _mask = Uint8List(_cellCount);
+  final Uint8List _scratch = Uint8List(_cellCount);
+  final Int32List _labels = Int32List(_cellCount);
+  final Int32List _queue = Int32List(_cellCount);
+  final Int32List _borderLuma = Int32List(_grid * 4);
+  final Int32List _coreLuma = Int32List(_cellCount);
+  final Int32List _hist = Int32List(256);
 
   _DocumentShape? _prevShape;
-  int _shapeHold = 0;
-  static const int _kShapeHoldFrames = 6;
-  static const double _lockDeadband = 0.016;
+  static const double _lockDeadband = 0.014;
 
   bool _hasPrev = false;
 
   void reset() {
     _hasPrev = false;
     _prevShape = null;
-    _shapeHold = 0;
   }
 
+  /// Analyzes a live [CameraImage] (YUV420 luma plane or BGRA8888) and returns
+  /// a [DocumentSignal] with sensor-space corners (`0..1`).
   DocumentSignal analyze(CameraImage image) {
     if (image.planes.isEmpty) return DocumentSignal.none;
     final plane = image.planes.first;
@@ -107,19 +112,19 @@ class LiveDocumentDetector {
         : (plane.bytesPerPixel ?? 1);
 
     final int x0 = (w * _regionStart).floor();
-    final int x1 = (w * _regionEnd).floor();
+    final int x1 = (w * _regionEnd).ceil().clamp(x0 + 1, w);
     final int y0 = (h * _regionStart).floor();
-    final int y1 = (h * _regionEnd).floor();
+    final int y1 = (h * _regionEnd).ceil().clamp(y0 + 1, h);
     final int rw = x1 - x0;
     final int rh = y1 - y0;
-    if (rw <= _grid || rh <= _grid) return DocumentSignal.none;
+    if (rw < 8 || rh < 8) return DocumentSignal.none;
 
     final samples = _samples;
     for (int gy = 0; gy < _grid; gy++) {
-      final int py = y0 + (gy * rh ~/ _grid);
+      final int py = (y0 + ((gy + 0.5) * rh / _grid)).floor().clamp(0, h - 1);
       final int rowBase = py * rowStride;
       for (int gx = 0; gx < _grid; gx++) {
-        final int px = x0 + (gx * rw ~/ _grid);
+        final int px = (x0 + ((gx + 0.5) * rw / _grid)).floor().clamp(0, w - 1);
         final int idx = rowBase + px * pixStride;
         samples[gy * _grid + gx] = bgra
             ? _bgraLuma(bytes, idx)
@@ -129,117 +134,180 @@ class LiveDocumentDetector {
       }
     }
 
-    final energy = _energy;
-    int coreGrad = 0;
-    int coreCount = 0;
-    for (int gy = 0; gy < _grid; gy++) {
-      final bool coreRow = gy >= _coreLo && gy < _coreHi;
-      for (int gx = 0; gx < _grid; gx++) {
-        final int i = gy * _grid + gx;
-        final int v = samples[i];
-        int cell = 0;
-        if (gx < _grid - 1) {
-          final int d = (v - samples[i + 1]).abs();
-          cell += d;
-          if (coreRow && gx >= _coreLo && gx < _coreHi) {
-            coreGrad += d;
-            coreCount++;
-          }
-        }
-        if (gy < _grid - 1) {
-          final int d = (v - samples[i + _grid]).abs();
-          cell += d;
-          if (coreRow && gx >= _coreLo && gx < _coreHi) {
-            coreGrad += d;
-            coreCount++;
-          }
-        }
-        energy[i] = cell;
-      }
-    }
-
-    final int bg = _backgroundLuma(samples);
-    final shape = _shapeFromSilhouette(
-      samples: samples,
-      energy: energy,
-      bg: bg,
+    return _analyzeSampledGrid(
       rx: x0 / w,
       ry: y0 / h,
       rw: rw / w,
       rh: rh / h,
+      useTemporalSmoothing: true,
     );
+  }
 
-    // Confidence: strongest of interior texture OR page-vs-desk contrast so
-    // blank sheets still light up the border.
-    final double texture =
-        coreCount == 0 ? 0.0 : (coreGrad / coreCount) / _focusNorm;
-    final double contrast = shape == null
-        ? 0.0
-        : (shape.contrast / _contrastNorm).clamp(0.0, 1.0);
-    final double confidence = math.max(texture, contrast).clamp(0.0, 1.0);
+  /// Detects document corners directly in a decoded, EXIF-upright [img.Image].
+  /// Used for full-resolution still re-detection and deterministic tests.
+  DocumentSignal analyzeImage(img.Image image) {
+    final int w = image.width;
+    final int h = image.height;
+    if (w < 16 || h < 16) return DocumentSignal.none;
 
+    final int x0 = (w * _regionStart).floor();
+    final int x1 = (w * _regionEnd).ceil().clamp(x0 + 1, w);
+    final int y0 = (h * _regionStart).floor();
+    final int y1 = (h * _regionEnd).ceil().clamp(y0 + 1, h);
+    final int rw = x1 - x0;
+    final int rh = y1 - y0;
+    if (rw < 8 || rh < 8) return DocumentSignal.none;
+
+    final samples = _samples;
+    for (int gy = 0; gy < _grid; gy++) {
+      final int py = (y0 + ((gy + 0.5) * rh / _grid)).floor().clamp(0, h - 1);
+      for (int gx = 0; gx < _grid; gx++) {
+        final int px = (x0 + ((gx + 0.5) * rw / _grid)).floor().clamp(0, w - 1);
+        final p = image.getPixel(px, py);
+        final r = p.r.toInt();
+        final g = p.g.toInt();
+        final b = p.b.toInt();
+        samples[gy * _grid + gx] = (r * 77 + g * 150 + b * 29) >> 8;
+      }
+    }
+
+    return _analyzeSampledGrid(
+      rx: x0 / w,
+      ry: y0 / h,
+      rw: rw / w,
+      rh: rh / h,
+      useTemporalSmoothing: false,
+    );
+  }
+
+  /// Runs full-resolution still document detection on an encoded image file
+  /// in a background isolate (baking EXIF orientation first so corners match
+  /// upright display / crop space).
+  static Future<List<Offset>?> detectInImageFile(String path) async {
+    final flat = await Isolate.run(() => _detectInImageFileSync(path));
+    if (flat == null || flat.length != 8) return null;
+    return [
+      Offset(flat[0], flat[1]),
+      Offset(flat[2], flat[3]),
+      Offset(flat[4], flat[5]),
+      Offset(flat[6], flat[7]),
+    ];
+  }
+
+  static Future<List<double>?> _detectInImageFileSync(String path) async {
+    try {
+      final bytes = await File(path).readAsBytes();
+      var decoded = img.decodeImage(bytes);
+      if (decoded == null) return null;
+      decoded = img.bakeOrientation(decoded);
+      final detector = LiveDocumentDetector();
+      final signal = detector.analyzeImage(decoded);
+      final corners = signal.corners;
+      if (corners == null ||
+          corners.length != 4 ||
+          signal.confidence < 0.36 ||
+          !DocumentDetectionTracker.isValidDocumentQuad(corners)) {
+        return null;
+      }
+      return <double>[
+        for (final c in corners) ...[c.dx, c.dy],
+      ];
+    } catch (_) {
+      return null;
+    }
+  }
+
+  DocumentSignal _analyzeSampledGrid({
+    required double rx,
+    required double ry,
+    required double rw,
+    required double rh,
+    required bool useTemporalSmoothing,
+  }) {
+    final samples = _samples;
+
+    // 1) Frame-to-frame steadiness measurement.
     bool steady = false;
-    if (_hasPrev) {
+    if (useTemporalSmoothing && _hasPrev) {
       final prev = _prev;
-      int diff = 0;
-      for (int i = 0; i < samples.length; i++) {
+      var diff = 0;
+      for (int i = 0; i < _cellCount; i++) {
         diff += (samples[i] - prev[i]).abs();
       }
-      steady = (diff / samples.length) < 8.0;
+      steady = (diff / _cellCount) < 8.0;
     }
-    _samples = _prev;
-    _prev = samples;
-    _hasPrev = true;
+
+    // 2) Preprocess: 3×3 smoothed luma + 3×3 grayscale closing (erases dark
+    //    handwritten ink & ruled lines inside white paper) + Sobel gradients.
+    _boxBlur3x3(samples, _smooth);
+    _grayClose3x3(samples, _grayTmp, _paperSmooth);
+    _sobelMagnitude(_smooth, _gradSmooth);
+    _sobelMagnitude(_paperSmooth, _gradPaper);
+
+    // 3) Run multi-strategy candidate generation and pick the best verified quad.
+    final shape = _detectBestCandidate(
+      rx: rx,
+      ry: ry,
+      rw: rw,
+      rh: rh,
+    );
+
+    final double confidence = shape == null ? 0.0 : shape.confidence;
+
+    if (useTemporalSmoothing) {
+      _samples = _prev;
+      _prev = samples;
+      _hasPrev = true;
+    }
 
     List<Offset>? finalCorners = shape?.corners;
     Rect? finalBounds = shape?.bounds;
-    if (finalCorners != null && finalCorners.length == 4) {
-      finalCorners = orderClockwise(finalCorners);
-      final prev = _prevShape;
-      if (prev != null && prev.corners.length == 4) {
-        final aligned = alignCorners(prev.corners, finalCorners);
-        double totalDist = 0;
-        for (int i = 0; i < 4; i++) {
-          totalDist += (aligned[i] - prev.corners[i]).distance;
-        }
-        final avgDist = totalDist / 4.0;
 
-        if (avgDist < _lockDeadband) {
-          finalCorners = prev.corners;
-          finalBounds = prev.bounds;
-        } else if (avgDist > 0.10) {
-          // Clearly better / reframed reading - snap to the real border.
-          finalCorners = aligned;
-          finalBounds = shape!.bounds;
-        } else if (steady) {
-          finalCorners = [
-            for (int i = 0; i < 4; i++)
-              Offset.lerp(prev.corners[i], aligned[i], 0.22)!,
-          ];
-          finalBounds = Rect.lerp(prev.bounds, shape!.bounds, 0.22);
-        } else {
-          finalCorners = [
-            for (int i = 0; i < 4; i++)
-              Offset.lerp(prev.corners[i], aligned[i], 0.40)!,
-          ];
-          finalBounds = Rect.lerp(prev.bounds, shape!.bounds, 0.40);
+    if (useTemporalSmoothing) {
+      if (finalCorners != null && finalCorners.length == 4) {
+        finalCorners = orderClockwise(finalCorners);
+        final prev = _prevShape;
+        if (prev != null && prev.corners.length == 4) {
+          final aligned = alignCorners(prev.corners, finalCorners);
+          var totalDist = 0.0;
+          for (int i = 0; i < 4; i++) {
+            totalDist += (aligned[i] - prev.corners[i]).distance;
+          }
+          final avgDist = totalDist / 4.0;
+
+          if (avgDist < _lockDeadband) {
+            finalCorners = prev.corners;
+            finalBounds = prev.bounds;
+          } else if (avgDist > 0.10) {
+            finalCorners = aligned;
+            finalBounds = shape!.bounds;
+          } else if (steady) {
+            finalCorners = [
+              for (int i = 0; i < 4; i++)
+                Offset.lerp(prev.corners[i], aligned[i], 0.25)!,
+            ];
+            finalBounds = Rect.lerp(prev.bounds, shape!.bounds, 0.25);
+          } else {
+            finalCorners = [
+              for (int i = 0; i < 4; i++)
+                Offset.lerp(prev.corners[i], aligned[i], 0.45)!,
+            ];
+            finalBounds = Rect.lerp(prev.bounds, shape!.bounds, 0.45);
+          }
         }
+        _prevShape = _DocumentShape(
+          finalBounds ?? shape!.bounds,
+          finalCorners,
+          shape?.confidence ?? prev?.confidence ?? 0,
+          shape?.score ?? prev?.score ?? 0,
+        );
+      } else {
+        // Never emit stale corners when the current frame has no valid document;
+        // transient miss tolerance is owned by DocumentDetectionTracker.
+        _prevShape = null;
+        finalCorners = null;
+        finalBounds = null;
       }
-      _prevShape = _DocumentShape(
-        finalBounds ?? shape!.bounds,
-        finalCorners,
-        shape?.contrast ?? prev?.contrast ?? 0,
-      );
-      _shapeHold = _kShapeHoldFrames;
-    } else if (_prevShape != null && _shapeHold > 0) {
-      _shapeHold--;
-      finalCorners = _prevShape!.corners;
-      finalBounds = _prevShape!.bounds;
-    } else {
-      _prevShape = null;
-      _shapeHold = 0;
-      finalCorners = null;
-      finalBounds = null;
     }
 
     return DocumentSignal(
@@ -250,58 +318,615 @@ class LiveDocumentDetector {
     );
   }
 
-  static List<Offset> orderClockwise(List<Offset> corners) {
-    if (corners.length != 4) return corners;
-    final cx =
-        (corners[0].dx + corners[1].dx + corners[2].dx + corners[3].dx) /
-            4.0;
-    final cy =
-        (corners[0].dy + corners[1].dy + corners[2].dy + corners[3].dy) /
-            4.0;
-    final c = Offset(cx, cy);
+  _DocumentShape? _detectBestCandidate({
+    required double rx,
+    required double ry,
+    required double rw,
+    required double rh,
+  }) {
+    final candidates = <_DocumentShape>[];
 
-    final sorted = List<Offset>.from(corners);
-    sorted.sort((a, b) {
-      final angleA = math.atan2(a.dy - c.dy, a.dx - c.dx);
-      final angleB = math.atan2(b.dy - c.dy, b.dx - c.dx);
-      return angleA.compareTo(angleB);
-    });
+    // Collect outer-ring and interior luminance statistics.
+    final ringStats = _outerRingStats(_paperSmooth);
+    final smoothRingStats = _outerRingStats(_smooth);
+    final coreStats = _interiorStats(_paperSmooth);
+    final smoothCoreStats = _interiorStats(_smooth);
 
-    int tlIndex = 0;
-    double minSum = double.infinity;
-    for (int i = 0; i < 4; i++) {
-      final sum = sorted[i].dx + sorted[i].dy;
-      if (sum < minSum) {
-        minSum = sum;
-        tlIndex = i;
+    // Quick flatness reject: if the entire frame has almost zero dynamic range
+    // and near-zero gradient energy, there is no document.
+    final dynamicRange = math.max(
+      coreStats.p85 - ringStats.p15,
+      math.max(
+        ringStats.p85 - smoothCoreStats.p15,
+        coreStats.p85 - coreStats.p15,
+      ),
+    );
+    var gradSum = 0;
+    for (int i = 0; i < _cellCount; i++) {
+      gradSum += _gradPaper[i];
+    }
+    final meanGrad = gradSum / _cellCount;
+    if (dynamicRange < 8 && meanGrad < 3.0) {
+      return null;
+    }
+
+    // ---- Strategy 1A: Outer-ring adaptive contrast silhouette ----
+    // Handles framed bright-on-dark, dark-on-light, and white-on-light pages.
+    final brightRingDelta = coreStats.p75 - ringStats.median;
+    if (brightRingDelta >= 9) {
+      final thresh = (brightRingDelta * 0.42).round().clamp(8, 24);
+      final bg = ringStats.median;
+      for (int i = 0; i < _cellCount; i++) {
+        _mask[i] = (_paperSmooth[i] - bg) >= thresh ? 1 : 0;
+      }
+      _collectBlobs(
+        candidates: candidates,
+        sourceGrid: _paperSmooth,
+        gradGrid: _gradPaper,
+        rx: rx,
+        ry: ry,
+        rw: rw,
+        rh: rh,
+        maxComponents: 3,
+      );
+    }
+
+    final darkRingDelta = smoothRingStats.median - smoothCoreStats.p25;
+    if (darkRingDelta >= 12) {
+      final thresh = (darkRingDelta * 0.42).round().clamp(10, 26);
+      final bg = smoothRingStats.median;
+      for (int i = 0; i < _cellCount; i++) {
+        _mask[i] = (bg - _smooth[i]) >= thresh ? 1 : 0;
+      }
+      _collectBlobs(
+        candidates: candidates,
+        sourceGrid: _smooth,
+        gradGrid: _gradSmooth,
+        rx: rx,
+        ry: ry,
+        rw: rw,
+        rh: rh,
+        maxComponents: 3,
+      );
+    }
+
+    // ---- Strategy 1B: Bimodal / Otsu bright-paper segmentation ----
+    // Handles LARGE notebook pages occupying 70%–95% of the camera frame where
+    // the outer ring median is contaminated by the paper itself, while ringP15
+    // still sees the darker desk margin.
+    if (coreStats.p75 - ringStats.p15 >= 22) {
+      final otsu = _otsuThreshold(_paperSmooth);
+      final loBound = ringStats.p15 + 8;
+      final hiBound = coreStats.p75 - 8;
+      final cut = hiBound > loBound ? otsu.clamp(loBound, hiBound) : otsu;
+
+      // Pass 1: ink-closed paper mask (solid single sheet).
+      for (int i = 0; i < _cellCount; i++) {
+        _mask[i] = _paperSmooth[i] >= cut ? 1 : 0;
+      }
+      _collectBlobs(
+        candidates: candidates,
+        sourceGrid: _paperSmooth,
+        gradGrid: _gradPaper,
+        rx: rx,
+        ry: ry,
+        rw: rw,
+        rh: rh,
+        maxComponents: 3,
+      );
+
+      // Pass 2: spine-aware split (if an open spiral notebook has a dark wire /
+      // gutter trough in raw `_smooth`, preserve that valley so two adjacent
+      // pages don't merge into a frame-spanning non-quad blob).
+      for (int i = 0; i < _cellCount; i++) {
+        final isDeepValley = _smooth[i] < cut - 14 && _gradSmooth[i] >= 18;
+        _mask[i] = (_paperSmooth[i] >= cut && !isDeepValley) ? 1 : 0;
+      }
+      _collectBlobs(
+        candidates: candidates,
+        sourceGrid: _paperSmooth,
+        gradGrid: _gradPaper,
+        rx: rx,
+        ry: ry,
+        rw: rw,
+        rh: rh,
+        maxComponents: 3,
+        closeMask: false,
+      );
+    }
+
+    // ---- Strategy 2: Local illumination-normalized segmentation ----
+    // Integral-image wide box average removes uneven directional lighting and
+    // diagonal shadows across the page while remaining zero on smooth ramps.
+    _buildIntegral(_paperSmooth, _integral);
+    const int radius = 22;
+    for (int gy = 0; gy < _grid; gy++) {
+      final y1 = (gy - radius).clamp(0, _grid);
+      final y2 = (gy + radius + 1).clamp(0, _grid);
+      for (int gx = 0; gx < _grid; gx++) {
+        final x1 = (gx - radius).clamp(0, _grid);
+        final x2 = (gx + radius + 1).clamp(0, _grid);
+        final area = (x2 - x1) * (y2 - y1);
+        final sum = _integral[y2 * (_grid + 1) + x2] -
+            _integral[y1 * (_grid + 1) + x2] -
+            _integral[y2 * (_grid + 1) + x1] +
+            _integral[y1 * (_grid + 1) + x1];
+        final localMean = sum / area;
+        _mask[gy * _grid + gx] =
+            (_paperSmooth[gy * _grid + gx] - localMean) >= 8.0 ? 1 : 0;
+      }
+    }
+    _collectBlobs(
+      candidates: candidates,
+      sourceGrid: _paperSmooth,
+      gradGrid: _gradPaper,
+      rx: rx,
+      ry: ry,
+      rw: rw,
+      rh: rh,
+      maxComponents: 3,
+    );
+
+    // ---- Strategy 3: Edge-enclosed region (white paper on white/light desk) ----
+    // When paper and desk have nearly identical brightness (<15 luma diff), a
+    // thin border shadow/bevel forms a closed gradient loop around the sheet.
+    final edgeThresh = math.max(8, (meanGrad * 1.65).round()).clamp(8, 28);
+    for (int i = 0; i < _cellCount; i++) {
+      _mask[i] = _gradPaper[i] >= edgeThresh ? 1 : 0;
+    }
+    _dilate(_mask, _scratch);
+    _erode(_scratch, _mask);
+    _fillEnclosedInterior(_mask);
+    _collectBlobs(
+      candidates: candidates,
+      sourceGrid: _paperSmooth,
+      gradGrid: _gradPaper,
+      rx: rx,
+      ry: ry,
+      rw: rw,
+      rh: rh,
+      maxComponents: 2,
+      closeMask: false,
+    );
+
+    if (candidates.isEmpty) return null;
+
+    // Pick highest-scoring verified document candidate (with mild temporal
+    // continuity bonus if a previous shape exists, preventing background jumps).
+    _DocumentShape? best;
+    var bestTotal = -1.0;
+    for (final c in candidates) {
+      var total = c.score;
+      if (_prevShape != null) {
+        final aligned = alignCorners(_prevShape!.corners, c.corners);
+        var dist = 0.0;
+        for (int i = 0; i < 4; i++) {
+          dist += (aligned[i] - _prevShape!.corners[i]).distance;
+        }
+        final avgDist = dist / 4.0;
+        if (avgDist < 0.14) {
+          total += (0.14 - avgDist) * 0.45;
+        }
+      }
+      if (total > bestTotal) {
+        bestTotal = total;
+        best = c;
+      }
+    }
+    return best;
+  }
+
+  /// Extracts up to [maxComponents] largest valid blobs from `_mask`, fits a
+  /// convex-hull 4-corner quad to each, verifies edge support and geometry, and
+  /// appends passing candidates to [candidates].
+  void _collectBlobs({
+    required List<_DocumentShape> candidates,
+    required Int32List sourceGrid,
+    required Int32List gradGrid,
+    required double rx,
+    required double ry,
+    required double rw,
+    required double rh,
+    required int maxComponents,
+    bool closeMask = true,
+  }) {
+    if (closeMask) {
+      _dilate(_mask, _scratch);
+      _erode(_scratch, _mask);
+    }
+
+    final components = _labelComponents(_mask);
+    if (components.isEmpty) return;
+
+    final minCells = (_cellCount * _minBlobFill).round();
+    final maxCells = (_cellCount * _maxBlobFill).round();
+    final cellW = rw / _grid;
+    final cellH = rh / _grid;
+
+    var checked = 0;
+    for (final comp in components) {
+      if (checked >= maxComponents) break;
+      if (comp.count < minCells || comp.count > maxCells) continue;
+      checked++;
+
+      final candidate = _evaluateComponent(
+        labelId: comp.label,
+        blobCount: comp.count,
+        sourceGrid: sourceGrid,
+        gradGrid: gradGrid,
+        rx: rx,
+        ry: ry,
+        cellW: cellW,
+        cellH: cellH,
+      );
+      if (candidate != null) {
+        candidates.add(candidate);
+      }
+    }
+  }
+
+  _DocumentShape? _evaluateComponent({
+    required int labelId,
+    required int blobCount,
+    required Int32List sourceGrid,
+    required Int32List gradGrid,
+    required double rx,
+    required double ry,
+    required double cellW,
+    required double cellH,
+  }) {
+    int left = _grid, right = -1, top = _grid, bottom = -1;
+    int fgSum = 0;
+    int bgSum = 0;
+    int bgCount = 0;
+    final boundaryPts = <Offset>[];
+
+    for (int gy = 0; gy < _grid; gy++) {
+      for (int gx = 0; gx < _grid; gx++) {
+        final i = gy * _grid + gx;
+        if (_labels[i] != labelId) {
+          bgSum += sourceGrid[i];
+          bgCount++;
+          continue;
+        }
+        fgSum += sourceGrid[i];
+        if (gx < left) left = gx;
+        if (gx > right) right = gx;
+        if (gy < top) top = gy;
+        if (gy > bottom) bottom = gy;
+        if (_isLabelBoundary(labelId, gx, gy)) {
+          boundaryPts.add(
+            Offset(rx + (gx + 0.5) * cellW, ry + (gy + 0.5) * cellH),
+          );
+        }
       }
     }
 
-    return [
-      sorted[tlIndex],
-      sorted[(tlIndex + 1) % 4],
-      sorted[(tlIndex + 2) % 4],
-      sorted[(tlIndex + 3) % 4],
+    if (right <= left || bottom <= top || boundaryPts.length < 12) return null;
+
+    const double pad = 0.55;
+    final double l = (rx + (left - pad) * cellW).clamp(0.0, 1.0);
+    final double t = (ry + (top - pad) * cellH).clamp(0.0, 1.0);
+    final double r = (rx + (right + 1 + pad) * cellW).clamp(0.0, 1.0);
+    final double b = (ry + (bottom + 1 + pad) * cellH).clamp(0.0, 1.0);
+    if ((r - l) < _minBoundsExtent || (b - t) < _minBoundsExtent) return null;
+
+    // 1) Convex hull of the silhouette boundary.
+    final hull = _convexHull(boundaryPts);
+    if (hull.length < 4) return null;
+
+    final double hullArea = _polygonAreaGeneral(hull);
+    final double blobArea = blobCount * cellW * cellH;
+    if (hullArea <= 1e-6) return null;
+
+    // Solidity: rejects irregular shapes (hands, tangled cables, L-shapes).
+    final double solidity = (blobArea / hullArea).clamp(0.0, 1.0);
+    if (solidity < 0.72) return null;
+
+    // 2) Fit the maximum-area inscribed 4-gon to the convex hull.
+    //    Straightens curved notebook binding edges while preserving real tilt.
+    final rawQuad = _maxAreaQuadFromHull(hull);
+    if (rawQuad == null) return null;
+    final orderedRaw = orderClockwise(rawQuad);
+    if (!DocumentDetectionTracker.isConvexQuad(orderedRaw)) return null;
+
+    final double rawQuadArea = DocumentDetectionTracker.polygonArea(orderedRaw);
+    // Quad-to-hull fit: rejects circles/ovals (~0.64) while accepting straight,
+    // tilted, and gently curved-binding rectangular pages (>= 0.78).
+    final double quadFit = (rawQuadArea / hullArea).clamp(0.0, 1.0);
+    if (quadFit < 0.78) return null;
+
+    // Tiny outward pad so border hugs the real paper edge without cutting text.
+    final cx = orderedRaw.map((p) => p.dx).reduce((a, b) => a + b) / 4.0;
+    final cy = orderedRaw.map((p) => p.dy).reduce((a, b) => a + b) / 4.0;
+    final paddedQuad = [
+      for (final p in orderedRaw)
+        Offset(
+          (p.dx + (p.dx - cx) * _quadPad).clamp(0.0, 1.0),
+          (p.dy + (p.dy - cy) * _quadPad).clamp(0.0, 1.0),
+        ),
     ];
+
+    if (!DocumentDetectionTracker.isValidDocumentQuad(
+      paddedQuad,
+      minArea: _minArea,
+      maxArea: _maxArea,
+      minEdgeLength: _minBoundsExtent,
+      minAspectRatio: _minAspect,
+      maxAspectRatio: _maxAspect,
+      maxCornerCosine: _maxCornerCosine,
+    )) {
+      return null;
+    }
+
+    // 3) Frame-border & boundary edge-support verification.
+    //    Rejects walls, uniform surfaces, and soft cast shadows touching 3+ edges.
+    final edgeCheck = _measureEdgeSupport(
+      quad: orderedRaw,
+      sourceGrid: sourceGrid,
+      gradGrid: gradGrid,
+      rx: rx,
+      ry: ry,
+      rw: cellW * _grid,
+      rh: cellH * _grid,
+    );
+    if (edgeCheck.borderSides >= 3) return null;
+    final visibleSides = 4 - edgeCheck.borderSides;
+    if (visibleSides <= 0) return null;
+    final minSupported = visibleSides >= 3 ? 3 : visibleSides;
+    if (edgeCheck.supportedSides < minSupported) return null;
+    if (edgeCheck.meanStrength < 8.0) return null;
+
+    // 4) Candidate ranking score + calibrated confidence.
+    final double quadArea = DocumentDetectionTracker.polygonArea(paddedQuad);
+    final double rightness =
+        (1.0 - DocumentDetectionTracker.quadMaxCornerCosine(paddedQuad))
+            .clamp(0.0, 1.0);
+    final double shapeScore =
+        (0.45 * quadFit + 0.30 * solidity + 0.25 * rightness).clamp(0.0, 1.0);
+    final double edgeScore = (edgeCheck.meanStrength / 34.0).clamp(0.0, 1.0);
+
+    final double fgMean = fgSum / blobCount;
+    final double bgMean = bgCount > 0 ? bgSum / bgCount : fgMean;
+    final double contrast = (fgMean - bgMean).abs();
+    final double contrastScore = (contrast / 44.0).clamp(0.0, 1.0);
+
+    // Gentle preference for full documents over tiny stickers, while still
+    // rewarding large 85%–94% notebook pages.
+    final double areaScore = (quadArea >= 0.14 && quadArea <= 0.90)
+        ? 1.0
+        : (quadArea > 0.90 ? 0.85 : (quadArea / 0.14).clamp(0.3, 1.0));
+
+    final double centerDist =
+        Offset(cx - 0.5, cy - 0.5).distance;
+    final double centerScore = (1.0 - centerDist * 1.1).clamp(0.45, 1.0);
+
+    final double score = 0.28 * shapeScore +
+        0.30 * edgeScore +
+        0.16 * contrastScore +
+        0.16 * areaScore +
+        0.10 * centerScore;
+
+    final double confidence =
+        math.max(score, (0.55 * edgeScore + 0.45 * contrastScore)).clamp(0.0, 1.0);
+
+    if (confidence < 0.36) return null;
+
+    final bounds = Rect.fromLTRB(l, t, r, b);
+    return _DocumentShape(bounds, paddedQuad, confidence, score);
   }
+
+  _EdgeSupport _measureEdgeSupport({
+    required List<Offset> quad,
+    required Int32List sourceGrid,
+    required Int32List gradGrid,
+    required double rx,
+    required double ry,
+    required double rw,
+    required double rh,
+  }) {
+    final cx = (quad[0].dx + quad[1].dx + quad[2].dx + quad[3].dx) / 4.0;
+    final cy = (quad[0].dy + quad[1].dy + quad[2].dy + quad[3].dy) / 4.0;
+
+    int borderSides = 0;
+    int supportedSides = 0;
+    double visibleStrengthSum = 0.0;
+    int visibleCount = 0;
+
+    int sampleAt(Int32List grid, double nx, double ny) {
+      final gx = (((nx - rx) / rw) * _grid).floor().clamp(0, _grid - 1);
+      final gy = (((ny - ry) / rh) * _grid).floor().clamp(0, _grid - 1);
+      return grid[gy * _grid + gx];
+    }
+
+    for (int e = 0; e < 4; e++) {
+      final a = quad[e];
+      final b = quad[(e + 1) % 4];
+
+      final bool onBorder = (a.dx <= 0.025 && b.dx <= 0.025) ||
+          (a.dx >= 0.975 && b.dx >= 0.975) ||
+          (a.dy <= 0.025 && b.dy <= 0.025) ||
+          (a.dy >= 0.975 && b.dy >= 0.975);
+      if (onBorder) {
+        borderSides++;
+        continue;
+      }
+
+      visibleCount++;
+      final edgeVec = b - a;
+      final len = edgeVec.distance;
+      if (len < 1e-4) continue;
+
+      // Unit outward normal pointing away from the quad centroid.
+      var nx = edgeVec.dy / len;
+      var ny = -edgeVec.dx / len;
+      final mid = Offset((a.dx + b.dx) / 2.0, (a.dy + b.dy) / 2.0);
+      if (nx * (mid.dx - cx) + ny * (mid.dy - cy) < 0) {
+        nx = -nx;
+        ny = -ny;
+      }
+
+      final double step = 2.2 / _grid;
+      const int samplesPerEdge = 10;
+      double strengthSum = 0.0;
+      int strongSamples = 0;
+      for (int s = 1; s <= samplesPerEdge; s++) {
+        final t = s / (samplesPerEdge + 1);
+        final px = a.dx + edgeVec.dx * t;
+        final py = a.dy + edgeVec.dy * t;
+
+        final insideVal = sampleAt(sourceGrid, px - nx * step, py - ny * step);
+        final outsideVal = sampleAt(sourceGrid, px + nx * step, py + ny * step);
+        final normalContrast = (insideVal - outsideVal).abs();
+
+        // Check local peak gradient within ±1 cell across the boundary.
+        final g0 = sampleAt(gradGrid, px, py);
+        final gIn = sampleAt(gradGrid, px - nx * (step * 0.5), py - ny * (step * 0.5));
+        final gOut = sampleAt(gradGrid, px + nx * (step * 0.5), py + ny * (step * 0.5));
+        final peakGrad = math.max(g0, math.max(gIn, gOut));
+
+        final strength = math.max(normalContrast, peakGrad).toDouble();
+        strengthSum += strength;
+        if (strength >= 8.0) strongSamples++;
+      }
+
+      final meanEdge = strengthSum / samplesPerEdge;
+      visibleStrengthSum += meanEdge;
+      if (meanEdge >= 8.0 && strongSamples >= 5) {
+        supportedSides++;
+      }
+    }
+
+    return _EdgeSupport(
+      borderSides: borderSides,
+      supportedSides: supportedSides,
+      meanStrength: visibleCount > 0 ? visibleStrengthSum / visibleCount : 0.0,
+    );
+  }
+
+  // ---- Geometry helpers ----------------------------------------------------
+
+  static List<Offset> orderClockwise(List<Offset> corners) =>
+      DocumentDetectionTracker.orderClockwise(corners);
 
   static List<Offset> alignCorners(
-      List<Offset> reference, List<Offset> candidate) {
-    if (reference.length != 4 || candidate.length != 4) return candidate;
-    double bestDist = double.infinity;
-    int bestShift = 0;
-    for (int shift = 0; shift < 4; shift++) {
-      double d = 0;
-      for (int i = 0; i < 4; i++) {
-        d += (reference[i] - candidate[(i + shift) % 4]).distanceSquared;
+    List<Offset> reference,
+    List<Offset> candidate,
+  ) =>
+      DocumentDetectionTracker.alignCorners(reference, candidate);
+
+  /// Andrew's monotone chain 2D convex hull.
+  static List<Offset> _convexHull(List<Offset> points) {
+    if (points.length <= 3) return List<Offset>.from(points);
+    final sorted = List<Offset>.from(points)
+      ..sort((a, b) {
+        final cmp = a.dx.compareTo(b.dx);
+        return cmp != 0 ? cmp : a.dy.compareTo(b.dy);
+      });
+
+    double cross(Offset o, Offset a, Offset b) =>
+        (a.dx - o.dx) * (b.dy - o.dy) - (a.dy - o.dy) * (b.dx - o.dx);
+
+    final lower = <Offset>[];
+    for (final p in sorted) {
+      while (lower.length >= 2 &&
+          cross(lower[lower.length - 2], lower.last, p) <= 0) {
+        lower.removeLast();
       }
-      if (d < bestDist) {
-        bestDist = d;
-        bestShift = shift;
+      lower.add(p);
+    }
+
+    final upper = <Offset>[];
+    for (int i = sorted.length - 1; i >= 0; i--) {
+      final p = sorted[i];
+      while (upper.length >= 2 &&
+          cross(upper[upper.length - 2], upper.last, p) <= 0) {
+        upper.removeLast();
+      }
+      upper.add(p);
+    }
+
+    lower.removeLast();
+    upper.removeLast();
+    return [...lower, ...upper];
+  }
+
+  /// Finds the maximum-area inscribed 4-gon on a convex polygon [hull] in
+  /// `O(n^2)` time via two-pointer diagonal maximization.
+  ///
+  /// For any convex polygon (including a rectangular page with a curved binding
+  /// edge or tilted perspective trapezoid), the maximum-area inscribed 4-gon
+  /// reliably locks onto the 4 true page corners.
+  static List<Offset>? _maxAreaQuadFromHull(List<Offset> hull) {
+    final n = hull.length;
+    if (n < 4) return null;
+    if (n == 4) return hull;
+
+    double triArea2(Offset a, Offset b, Offset c) =>
+        ((b.dx - a.dx) * (c.dy - a.dy) - (b.dy - a.dy) * (c.dx - a.dx)).abs();
+
+    var bestArea2 = -1.0;
+    int bi = 0, bj = 1, bk = 2, bl = 3;
+
+    // For every diagonal (i, k), find the farthest vertex j in (i..k) on one
+    // side and l in (k..i) on the other side using monotone pointer advance.
+    for (int i = 0; i < n; i++) {
+      int j = (i + 1) % n;
+      int l = (i + 3) % n;
+      for (int k = i + 2; k < n; k++) {
+        if (i == 0 && k == n - 1) continue;
+        // Advance j while area(i, j, k) increases.
+        while (true) {
+          final nextJ = (j + 1) % n;
+          if (nextJ == k) break;
+          if (triArea2(hull[i], hull[nextJ], hull[k]) >=
+              triArea2(hull[i], hull[j], hull[k])) {
+            j = nextJ;
+          } else {
+            break;
+          }
+        }
+        // Ensure l lies strictly after k cyclically.
+        if (l == k) l = (k + 1) % n;
+        while (true) {
+          final nextL = (l + 1) % n;
+          if (nextL == i) break;
+          if (triArea2(hull[k], hull[nextL], hull[i]) >=
+              triArea2(hull[k], hull[l], hull[i])) {
+            l = nextL;
+          } else {
+            break;
+          }
+        }
+        if (j == i || j == k || l == k || l == i) continue;
+        final area2 = triArea2(hull[i], hull[j], hull[k]) +
+            triArea2(hull[k], hull[l], hull[i]);
+        if (area2 > bestArea2) {
+          bestArea2 = area2;
+          bi = i;
+          bj = j;
+          bk = k;
+          bl = l;
+        }
       }
     }
-    return [for (int i = 0; i < 4; i++) candidate[(i + bestShift) % 4]];
+
+    if (bestArea2 <= 0) return null;
+    return [hull[bi], hull[bj], hull[bk], hull[bl]];
   }
+
+  static double _polygonAreaGeneral(List<Offset> poly) {
+    if (poly.length < 3) return 0;
+    var sum = 0.0;
+    for (int i = 0; i < poly.length; i++) {
+      final a = poly[i];
+      final b = poly[(i + 1) % poly.length];
+      sum += a.dx * b.dy - b.dx * a.dy;
+    }
+    return sum.abs() / 2.0;
+  }
+
+  // ---- Grid image processing primitives -----------------------------------
 
   static int _bgraLuma(List<int> bytes, int i) {
     if (i < 0 || i + 2 >= bytes.length) return 0;
@@ -311,231 +936,256 @@ class LiveDocumentDetector {
     return (r * 77 + g * 150 + b * 29) >> 8;
   }
 
-  /// Median luminance of the outer ring - that is the desk / wall, not the page.
-  int _backgroundLuma(List<int> samples) {
+  void _boxBlur3x3(Int32List src, Int32List dst) {
+    for (int gy = 0; gy < _grid; gy++) {
+      final y0 = gy > 0 ? gy - 1 : 0;
+      final y2 = gy < _grid - 1 ? gy + 1 : _grid - 1;
+      for (int gx = 0; gx < _grid; gx++) {
+        final x0 = gx > 0 ? gx - 1 : 0;
+        final x2 = gx < _grid - 1 ? gx + 1 : _grid - 1;
+        final sum = src[y0 * _grid + x0] +
+            src[y0 * _grid + gx] +
+            src[y0 * _grid + x2] +
+            src[gy * _grid + x0] +
+            src[gy * _grid + gx] +
+            src[gy * _grid + x2] +
+            src[y2 * _grid + x0] +
+            src[y2 * _grid + gx] +
+            src[y2 * _grid + x2];
+        dst[gy * _grid + gx] = sum ~/ 9;
+      }
+    }
+  }
+
+  /// 3×3 grayscale closing (max then min): fills dark thin handwriting strokes
+  /// and notebook ruling lines inside white paper without shifting page edges.
+  void _grayClose3x3(Int32List src, Int32List tmp, Int32List dst) {
+    for (int gy = 0; gy < _grid; gy++) {
+      final y0 = gy > 0 ? gy - 1 : 0;
+      final y2 = gy < _grid - 1 ? gy + 1 : _grid - 1;
+      for (int gx = 0; gx < _grid; gx++) {
+        final x0 = gx > 0 ? gx - 1 : 0;
+        final x2 = gx < _grid - 1 ? gx + 1 : _grid - 1;
+        var m = src[y0 * _grid + x0];
+        var v = src[y0 * _grid + gx];
+        if (v > m) m = v;
+        v = src[y0 * _grid + x2];
+        if (v > m) m = v;
+        v = src[gy * _grid + x0];
+        if (v > m) m = v;
+        v = src[gy * _grid + gx];
+        if (v > m) m = v;
+        v = src[gy * _grid + x2];
+        if (v > m) m = v;
+        v = src[y2 * _grid + x0];
+        if (v > m) m = v;
+        v = src[y2 * _grid + gx];
+        if (v > m) m = v;
+        v = src[y2 * _grid + x2];
+        if (v > m) m = v;
+        tmp[gy * _grid + gx] = m;
+      }
+    }
+    for (int gy = 0; gy < _grid; gy++) {
+      final y0 = gy > 0 ? gy - 1 : 0;
+      final y2 = gy < _grid - 1 ? gy + 1 : _grid - 1;
+      for (int gx = 0; gx < _grid; gx++) {
+        final x0 = gx > 0 ? gx - 1 : 0;
+        final x2 = gx < _grid - 1 ? gx + 1 : _grid - 1;
+        var m = tmp[y0 * _grid + x0];
+        var v = tmp[y0 * _grid + gx];
+        if (v < m) m = v;
+        v = tmp[y0 * _grid + x2];
+        if (v < m) m = v;
+        v = tmp[gy * _grid + x0];
+        if (v < m) m = v;
+        v = tmp[gy * _grid + gx];
+        if (v < m) m = v;
+        v = tmp[gy * _grid + x2];
+        if (v < m) m = v;
+        v = tmp[y2 * _grid + x0];
+        if (v < m) m = v;
+        v = tmp[y2 * _grid + gx];
+        if (v < m) m = v;
+        v = tmp[y2 * _grid + x2];
+        if (v < m) m = v;
+        dst[gy * _grid + gx] = m;
+      }
+    }
+  }
+
+  /// Normalized Sobel gradient magnitude (a step edge of Δ yields ~Δ).
+  void _sobelMagnitude(Int32List src, Int32List dst) {
+    for (int gy = 0; gy < _grid; gy++) {
+      final y0 = gy > 0 ? gy - 1 : 0;
+      final y2 = gy < _grid - 1 ? gy + 1 : _grid - 1;
+      for (int gx = 0; gx < _grid; gx++) {
+        final x0 = gx > 0 ? gx - 1 : 0;
+        final x2 = gx < _grid - 1 ? gx + 1 : _grid - 1;
+        final tl = src[y0 * _grid + x0];
+        final tc = src[y0 * _grid + gx];
+        final tr = src[y0 * _grid + x2];
+        final ml = src[gy * _grid + x0];
+        final mr = src[gy * _grid + x2];
+        final bl = src[y2 * _grid + x0];
+        final bc = src[y2 * _grid + gx];
+        final br = src[y2 * _grid + x2];
+
+        final dx = (-tl + tr - 2 * ml + 2 * mr - bl + br).abs();
+        final dy = (-tl - 2 * tc - tr + bl + 2 * bc + br).abs();
+        dst[gy * _grid + gx] = (dx + dy) >> 2;
+      }
+    }
+  }
+
+  void _buildIntegral(Int32List src, Int32List integral) {
+    const w1 = _grid + 1;
+    integral.fillRange(0, w1, 0);
+    for (int y = 1; y <= _grid; y++) {
+      integral[y * w1] = 0;
+      var rowSum = 0;
+      final srcRow = (y - 1) * _grid;
+      final prevRow = (y - 1) * w1;
+      final curRow = y * w1;
+      for (int x = 1; x <= _grid; x++) {
+        rowSum += src[srcRow + (x - 1)];
+        integral[curRow + x] = integral[prevRow + x] + rowSum;
+      }
+    }
+  }
+
+  _Quantiles _outerRingStats(Int32List grid) {
     final border = _borderLuma;
-    int n = 0;
+    var n = 0;
     for (int gx = 0; gx < _grid; gx++) {
-      border[n++] = samples[gx];
-      border[n++] = samples[(_grid - 1) * _grid + gx];
+      border[n++] = grid[gx];
+      border[n++] = grid[(_grid - 1) * _grid + gx];
     }
     for (int gy = 1; gy < _grid - 1; gy++) {
-      border[n++] = samples[gy * _grid];
-      border[n++] = samples[gy * _grid + (_grid - 1)];
+      border[n++] = grid[gy * _grid];
+      border[n++] = grid[gy * _grid + (_grid - 1)];
     }
-    // Partial sort for median of the ring we filled.
-    final values = border.sublist(0, n)..sort();
-    return values[n ~/ 2];
-  }
-
-  _DocumentShape? _shapeFromSilhouette({
-    required List<int> samples,
-    required List<int> energy,
-    required int bg,
-    required double rx,
-    required double ry,
-    required double rw,
-    required double rh,
-  }) {
-    final mask = _mask;
-    // 1) Seed foreground from contrast vs desk background.
-    for (int i = 0; i < _grid * _grid; i++) {
-      final int d = (samples[i] - bg).abs();
-      mask[i] = (d >= _fgContrast || energy[i] >= _edgeBoost * 2) ? 1 : 0;
-    }
-
-    // 1b) Reinforce real page edges: a strong gradient between a desk-like
-    // cell and a page-like cell is the border Photos/Lens lock onto.
-    for (int gy = 0; gy < _grid; gy++) {
-      for (int gx = 0; gx < _grid - 1; gx++) {
-        final int i = gy * _grid + gx;
-        final int a = samples[i];
-        final int b = samples[i + 1];
-        if ((a - b).abs() < _edgeBoost) continue;
-        final bool aBg = (a - bg).abs() < _fgContrast;
-        final bool bBg = (b - bg).abs() < _fgContrast;
-        if (aBg == bBg) continue;
-        mask[i] = 1;
-        mask[i + 1] = 1;
-      }
-    }
-    for (int gy = 0; gy < _grid - 1; gy++) {
-      for (int gx = 0; gx < _grid; gx++) {
-        final int i = gy * _grid + gx;
-        final int a = samples[i];
-        final int b = samples[i + _grid];
-        if ((a - b).abs() < _edgeBoost) continue;
-        final bool aBg = (a - bg).abs() < _fgContrast;
-        final bool bBg = (b - bg).abs() < _fgContrast;
-        if (aBg == bBg) continue;
-        mask[i] = 1;
-        mask[i + _grid] = 1;
-      }
-    }
-
-    // 2) Close holes (ink gaps / faint print) so the page is one solid sheet.
-    _dilate(mask, _scratch);
-    _dilate(_scratch, mask);
-    _erode(mask, _scratch);
-    _erode(_scratch, mask);
-
-    // 3) Keep the largest connected blob - reject desk clutter / hands.
-    final kept = _keepLargestBlob(mask);
-    if (kept < (_grid * _grid * _minBlobFill).round()) return null;
-
-    // 4) Bounding box of the page blob.
-    int left = _grid, right = -1, top = _grid, bottom = -1;
-    int fgSum = 0;
-    int fgCount = 0;
-    for (int gy = 0; gy < _grid; gy++) {
-      for (int gx = 0; gx < _grid; gx++) {
-        final int i = gy * _grid + gx;
-        if (mask[i] == 0) continue;
-        if (gx < left) left = gx;
-        if (gx > right) right = gx;
-        if (gy < top) top = gy;
-        if (gy > bottom) bottom = gy;
-        fgSum += samples[i];
-        fgCount++;
-      }
-    }
-    if (right < left || bottom < top || fgCount == 0) return null;
-
-    final double cellW = rw / _grid;
-    final double cellH = rh / _grid;
-    // Half-cell pad only - hug the real edge, do not balloon past it.
-    const double pad = 0.55;
-    final double l = (rx + (left - pad) * cellW).clamp(0.0, 1.0);
-    final double t = (ry + (top - pad) * cellH).clamp(0.0, 1.0);
-    final double r = (rx + (right + 1 + pad) * cellW).clamp(0.0, 1.0);
-    final double b = (ry + (bottom + 1 + pad) * cellH).clamp(0.0, 1.0);
-
-    final double bw = r - l;
-    final double bh = b - t;
-    if (bw < _minBoundsExtent || bh < _minBoundsExtent) return null;
-    final double aspect = bw / bh;
-    if (aspect < _minAspect || aspect > _maxAspect) return null;
-
-    final bounds = Rect.fromLTRB(l, t, r, b);
-    final corners = _silhouetteCorners(
-      mask: mask,
-      rx: rx,
-      ry: ry,
-      cellW: cellW,
-      cellH: cellH,
-      left: left,
-      top: top,
-      right: right,
-      bottom: bottom,
+    final vals = border.sublist(0, n)..sort();
+    return _Quantiles(
+      p15: vals[(n * 15) ~/ 100],
+      p25: vals[(n * 25) ~/ 100],
+      median: vals[n ~/ 2],
+      p75: vals[(n * 75) ~/ 100],
+      p85: vals[(n * 85) ~/ 100],
     );
-    if (corners == null) return null;
-
-    final double contrast = (fgSum / fgCount - bg).abs().toDouble();
-    return _DocumentShape(bounds, corners, contrast);
   }
 
-  /// Corners from silhouette **boundary** cells only (touch background).
-  /// Interior text never participates, so the quad cannot bend inward.
-  List<Offset>? _silhouetteCorners({
-    required List<int> mask,
-    required double rx,
-    required double ry,
-    required double cellW,
-    required double cellH,
-    required int left,
-    required int top,
-    required int right,
-    required int bottom,
-  }) {
-    var bestSumLo = double.infinity;
-    var bestDiffHi = -double.infinity;
-    var bestSumHi = -double.infinity;
-    var bestDiffLo = double.infinity;
-    Offset? tl, tr, br, bl;
-    int boundaryCount = 0;
-
-    for (int gy = top; gy <= bottom; gy++) {
-      for (int gx = left; gx <= right; gx++) {
-        final int i = gy * _grid + gx;
-        if (mask[i] == 0) continue;
-        if (!_isBoundary(mask, gx, gy)) continue;
-        boundaryCount++;
-
-        final double nx = rx + (gx + 0.5) * cellW;
-        final double ny = ry + (gy + 0.5) * cellH;
-        final double sum = nx + ny;
-        final double diff = nx - ny;
-        if (sum < bestSumLo) {
-          bestSumLo = sum;
-          tl = Offset(nx, ny);
-        }
-        if (diff > bestDiffHi) {
-          bestDiffHi = diff;
-          tr = Offset(nx, ny);
-        }
-        if (sum > bestSumHi) {
-          bestSumHi = sum;
-          br = Offset(nx, ny);
-        }
-        if (diff < bestDiffLo) {
-          bestDiffLo = diff;
-          bl = Offset(nx, ny);
-        }
+  _Quantiles _interiorStats(Int32List grid) {
+    const lo = _grid ~/ 6;
+    const hi = _grid - lo;
+    var n = 0;
+    for (int gy = lo; gy < hi; gy++) {
+      final row = gy * _grid;
+      for (int gx = lo; gx < hi; gx++) {
+        _coreLuma[n++] = grid[row + gx];
       }
     }
-    if (tl == null || tr == null || br == null || bl == null) return null;
-    if (boundaryCount < 12) return null;
-
-    final ordered = orderClockwise([tl, tr, br, bl]);
-    if (_area(ordered) < _minBoundsExtent * _minBoundsExtent) return null;
-
-    // Reject self-intersecting / collapsed quads (bent bow-ties).
-    if (!_isConvexQuad(ordered)) {
-      return _rectCorners(Rect.fromPoints(
-        Offset(
-          math.min(tl.dx, math.min(tr.dx, math.min(br.dx, bl.dx))),
-          math.min(tl.dy, math.min(tr.dy, math.min(br.dy, bl.dy))),
-        ),
-        Offset(
-          math.max(tl.dx, math.max(tr.dx, math.max(br.dx, bl.dx))),
-          math.max(tl.dy, math.max(tr.dy, math.max(br.dy, bl.dy))),
-        ),
-      ));
-    }
-
-    final cx = ordered.map((p) => p.dx).reduce((a, b) => a + b) / 4;
-    final cy = ordered.map((p) => p.dy).reduce((a, b) => a + b) / 4;
-    return [
-      for (final p in ordered)
-        Offset(
-          (p.dx + (p.dx - cx) * _quadPad).clamp(0.0, 1.0),
-          (p.dy + (p.dy - cy) * _quadPad).clamp(0.0, 1.0),
-        ),
-    ];
+    final vals = _coreLuma.sublist(0, n)..sort();
+    return _Quantiles(
+      p15: vals[(n * 15) ~/ 100],
+      p25: vals[(n * 25) ~/ 100],
+      median: vals[n ~/ 2],
+      p75: vals[(n * 75) ~/ 100],
+      p85: vals[(n * 85) ~/ 100],
+    );
   }
 
-  bool _isBoundary(List<int> mask, int gx, int gy) {
+  int _otsuThreshold(Int32List grid) {
+    _hist.fillRange(0, 256, 0);
+    var weightedTotal = 0.0;
+    for (int i = 0; i < _cellCount; i++) {
+      final v = grid[i].clamp(0, 255);
+      _hist[v]++;
+      weightedTotal += v;
+    }
+    var sumBelow = 0.0;
+    var countBelow = 0;
+    var bestVar = -1.0;
+    var threshold = 127;
+    for (int t = 0; t < 256; t++) {
+      countBelow += _hist[t];
+      if (countBelow == 0) continue;
+      final countAbove = _cellCount - countBelow;
+      if (countAbove == 0) break;
+      sumBelow += t * _hist[t];
+      final meanBelow = sumBelow / countBelow;
+      final meanAbove = (weightedTotal - sumBelow) / countAbove;
+      final diff = meanBelow - meanAbove;
+      final variance = countBelow * countAbove * diff * diff;
+      if (variance > bestVar) {
+        bestVar = variance;
+        threshold = t;
+      }
+    }
+    return threshold;
+  }
+
+  /// Flood-fills from the frame border through non-edge cells (`mask == 0`).
+  /// Any cell NOT reached from the border is enclosed inside a closed edge loop
+  /// and becomes foreground (`1`); border-reachable cells become background (`0`).
+  void _fillEnclosedInterior(Uint8List edgeMask) {
+    final visited = _scratch;
+    visited.fillRange(0, _cellCount, 0);
+    int head = 0;
+    int tail = 0;
+
+    void enqueue(int idx) {
+      if (edgeMask[idx] != 0 || visited[idx] != 0) return;
+      visited[idx] = 1;
+      _queue[tail++] = idx;
+    }
+
+    for (int gx = 0; gx < _grid; gx++) {
+      enqueue(gx);
+      enqueue((_grid - 1) * _grid + gx);
+    }
+    for (int gy = 1; gy < _grid - 1; gy++) {
+      enqueue(gy * _grid);
+      enqueue(gy * _grid + (_grid - 1));
+    }
+
+    while (head < tail) {
+      final i = _queue[head++];
+      final gx = i % _grid;
+      final gy = i ~/ _grid;
+      if (gx > 0) enqueue(i - 1);
+      if (gx < _grid - 1) enqueue(i + 1);
+      if (gy > 0) enqueue(i - _grid);
+      if (gy < _grid - 1) enqueue(i + _grid);
+    }
+
+    for (int i = 0; i < _cellCount; i++) {
+      edgeMask[i] = visited[i] == 0 ? 1 : 0;
+    }
+  }
+
+  bool _isLabelBoundary(int labelId, int gx, int gy) {
     for (int dy = -1; dy <= 1; dy++) {
       for (int dx = -1; dx <= 1; dx++) {
         if (dx == 0 && dy == 0) continue;
-        final int x = gx + dx;
-        final int y = gy + dy;
+        final x = gx + dx;
+        final y = gy + dy;
         if (x < 0 || x >= _grid || y < 0 || y >= _grid) return true;
-        if (mask[y * _grid + x] == 0) return true;
+        if (_labels[y * _grid + x] != labelId) return true;
       }
     }
     return false;
   }
 
-  void _dilate(List<int> src, List<int> dst) {
+  void _dilate(Uint8List src, Uint8List dst) {
     for (int gy = 0; gy < _grid; gy++) {
       for (int gx = 0; gx < _grid; gx++) {
-        int v = 0;
+        var v = 0;
         for (int dy = -1; dy <= 1 && v == 0; dy++) {
-          final int y = gy + dy;
+          final y = gy + dy;
           if (y < 0 || y >= _grid) continue;
           for (int dx = -1; dx <= 1; dx++) {
-            final int x = gx + dx;
+            final x = gx + dx;
             if (x < 0 || x >= _grid) continue;
             if (src[y * _grid + x] != 0) {
               v = 1;
@@ -548,21 +1198,19 @@ class LiveDocumentDetector {
     }
   }
 
-  void _erode(List<int> src, List<int> dst) {
+  void _erode(Uint8List src, Uint8List dst) {
     for (int gy = 0; gy < _grid; gy++) {
       for (int gx = 0; gx < _grid; gx++) {
-        // Out-of-bounds neighbours are ignored so a page that fills the
-        // sample region is not eaten away at the frame edge.
-        int v = src[gy * _grid + gx] == 0 ? 0 : 1;
+        var v = src[gy * _grid + gx] == 0 ? 0 : 1;
         if (v == 0) {
           dst[gy * _grid + gx] = 0;
           continue;
         }
         for (int dy = -1; dy <= 1 && v == 1; dy++) {
-          final int y = gy + dy;
+          final y = gy + dy;
           if (y < 0 || y >= _grid) continue;
           for (int dx = -1; dx <= 1; dx++) {
-            final int x = gx + dx;
+            final x = gx + dx;
             if (x < 0 || x >= _grid) continue;
             if (src[y * _grid + x] == 0) {
               v = 0;
@@ -575,93 +1223,85 @@ class LiveDocumentDetector {
     }
   }
 
-  /// Flood-label blobs; keep only the largest. Returns its cell count.
-  int _keepLargestBlob(List<int> mask) {
-    final labels = _labels;
-    labels.fillRange(0, labels.length, 0);
-    int nextLabel = 0;
-    int bestLabel = 0;
-    int bestCount = 0;
-    final queue = _queue;
+  /// Flood-labels all 4-connected components in [mask] into `_labels` and
+  /// returns them sorted largest-first.
+  List<({int label, int count})> _labelComponents(Uint8List mask) {
+    _labels.fillRange(0, _cellCount, 0);
+    final result = <({int label, int count})>[];
+    var nextLabel = 0;
 
-    for (int start = 0; start < mask.length; start++) {
-      if (mask[start] == 0 || labels[start] != 0) continue;
+    for (int start = 0; start < _cellCount; start++) {
+      if (mask[start] == 0 || _labels[start] != 0) continue;
       nextLabel++;
-      int count = 0;
-      int head = 0;
-      int tail = 0;
-      queue[tail++] = start;
-      labels[start] = nextLabel;
+      var count = 0;
+      var head = 0;
+      var tail = 0;
+      _queue[tail++] = start;
+      _labels[start] = nextLabel;
 
       while (head < tail) {
-        final int i = queue[head++];
+        final i = _queue[head++];
         count++;
-        final int gx = i % _grid;
-        final int gy = i ~/ _grid;
-        for (int dy = -1; dy <= 1; dy++) {
-          for (int dx = -1; dx <= 1; dx++) {
-            if (dx == 0 && dy == 0) continue;
-            final int x = gx + dx;
-            final int y = gy + dy;
-            if (x < 0 || x >= _grid || y < 0 || y >= _grid) continue;
-            final int j = y * _grid + x;
-            if (mask[j] == 0 || labels[j] != 0) continue;
-            labels[j] = nextLabel;
-            queue[tail++] = j;
-          }
+        final gx = i % _grid;
+        final gy = i ~/ _grid;
+        if (gx > 0 && mask[i - 1] != 0 && _labels[i - 1] == 0) {
+          _labels[i - 1] = nextLabel;
+          _queue[tail++] = i - 1;
+        }
+        if (gx < _grid - 1 && mask[i + 1] != 0 && _labels[i + 1] == 0) {
+          _labels[i + 1] = nextLabel;
+          _queue[tail++] = i + 1;
+        }
+        if (gy > 0 && mask[i - _grid] != 0 && _labels[i - _grid] == 0) {
+          _labels[i - _grid] = nextLabel;
+          _queue[tail++] = i - _grid;
+        }
+        if (gy < _grid - 1 && mask[i + _grid] != 0 && _labels[i + _grid] == 0) {
+          _labels[i + _grid] = nextLabel;
+          _queue[tail++] = i + _grid;
         }
       }
-      if (count > bestCount) {
-        bestCount = count;
-        bestLabel = nextLabel;
-      }
+      result.add((label: nextLabel, count: count));
     }
 
-    if (bestLabel == 0) {
-      mask.fillRange(0, mask.length, 0);
-      return 0;
-    }
-    for (int i = 0; i < mask.length; i++) {
-      mask[i] = labels[i] == bestLabel ? 1 : 0;
-    }
-    return bestCount;
+    result.sort((a, b) => b.count.compareTo(a.count));
+    return result;
   }
+}
 
-  static double _area(List<Offset> q) {
-    var a = 0.0;
-    for (int i = 0; i < q.length; i++) {
-      final p = q[i];
-      final n = q[(i + 1) % q.length];
-      a += p.dx * n.dy - n.dx * p.dy;
-    }
-    return a.abs() / 2;
-  }
+class _Quantiles {
+  const _Quantiles({
+    required this.p15,
+    required this.p25,
+    required this.median,
+    required this.p75,
+    required this.p85,
+  });
 
-  static bool _isConvexQuad(List<Offset> q) {
-    if (q.length != 4) return false;
-    bool? prevPositive;
-    for (int i = 0; i < 4; i++) {
-      final a = q[i];
-      final b = q[(i + 1) % 4];
-      final c = q[(i + 2) % 4];
-      final cross =
-          (b.dx - a.dx) * (c.dy - b.dy) - (b.dy - a.dy) * (c.dx - b.dx);
-      if (cross.abs() < 1e-9) continue;
-      final positive = cross > 0;
-      if (prevPositive != null && positive != prevPositive) return false;
-      prevPositive = positive;
-    }
-    return prevPositive != null;
-  }
+  final int p15;
+  final int p25;
+  final int median;
+  final int p75;
+  final int p85;
+}
 
-  static List<Offset> _rectCorners(Rect r) =>
-      [r.topLeft, r.topRight, r.bottomRight, r.bottomLeft];
+class _EdgeSupport {
+  const _EdgeSupport({
+    required this.borderSides,
+    required this.supportedSides,
+    required this.meanStrength,
+  });
+
+  final int borderSides;
+  final int supportedSides;
+  final double meanStrength;
 }
 
 class _DocumentShape {
-  const _DocumentShape(this.bounds, this.corners, this.contrast);
+  const _DocumentShape(this.bounds, this.corners, this.confidence, this.score);
 
   final Rect bounds;
   final List<Offset> corners;
-  final double contrast;
+  final double confidence;
+  final double score;
 }

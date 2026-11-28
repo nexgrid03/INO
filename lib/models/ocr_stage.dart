@@ -77,6 +77,23 @@ extension OcrStageX on OcrStage {
         OcrStage.finishing => 0.06,
       };
 
+  /// Cumulative progress of stages strictly *before* this one, in 0..1.
+  ///
+  /// Used when the pipeline reports that it is *entering* a stage so the UI
+  /// reflects only work already completed (e.g. entering [OcrStage.refining]
+  /// reports 52%, advancing to 88% only once refining finishes and
+  /// [OcrStage.saving] begins). [OcrStage.finishing] is emitted once extraction
+  /// has finished, so it maps to 1.0.
+  double get startedProgress {
+    if (this == OcrStage.finishing) return 1.0;
+    var sum = 0.0;
+    for (final s in OcrStage.values) {
+      if (s == this) break;
+      sum += s.weight;
+    }
+    return sum.clamp(0.0, 1.0);
+  }
+
   /// Cumulative progress once this stage COMPLETES, in 0..1.
   double get completedProgress {
     var sum = 0.0;
