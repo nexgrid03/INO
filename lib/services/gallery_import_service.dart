@@ -63,14 +63,15 @@ class GalleryImportService {
 
   /// Opens the device camera to capture a photo and returns its path, or `null`
   /// if the user backed out. Down-samples large captures (quality 88,
-  /// max 2600px) so the receipt scan stays fast without hurting legibility.
+  /// max 2400px) so the receipt scan stays fast and upload-skip compatible
+  /// without hurting legibility.
   Future<String?> captureFromCamera() async {
     try {
       final XFile? file = await _picker.pickImage(
         source: ImageSource.camera,
         imageQuality: 88,
-        maxWidth: 2600,
-        maxHeight: 2600,
+        maxWidth: 2400,
+        maxHeight: 2400,
       );
       return file?.path;
     } on Object catch (_) {

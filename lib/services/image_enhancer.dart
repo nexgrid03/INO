@@ -53,9 +53,9 @@ class ProcessedImage {
 class ImageEnhancer {
   ImageEnhancer._();
 
-  /// Hard cap on the longest side of any processed image. 2000 px keeps small
-  /// document text legible for ML Kit while bounding peak memory (~21 MB per
-  /// RGBA buffer) and ML Kit's native bitmap allocation.
+  /// Hard cap on the longest side of processed images (OCR, filters, PDFs).
+  /// 2000 px keeps small document text legible while bounding peak isolate
+  /// memory (~16 MB per RGBA buffer) and keeping PDF/upload sizes compact.
   static const int _kMaxDim = 2000;
 
   /// Upscale target (width) for the cropped "enhanced" candidate.
@@ -100,7 +100,7 @@ class ImageEnhancer {
       im = _capLongestSide(im, _kMaxDim);
       var out = img.grayscale(im);
       out = img.adjustColor(out, contrast: 1.18, brightness: 1.04);
-      return await _writeJpg(path, out, 'enhanced', 90);
+      return await _writeJpg(path, out, 'enhanced', 92);
     } catch (_) {
       return path;
     }
@@ -147,7 +147,7 @@ class ImageEnhancer {
         out = e;
       }
       return await _writeJpg(
-          path, out, ScanColorMode.values[modeIdx].name, 90);
+          path, out, ScanColorMode.values[modeIdx].name, 92);
     } catch (_) {
       return path;
     }

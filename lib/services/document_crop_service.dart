@@ -20,8 +20,10 @@ import 'package:image/image.dart' as img;
 class DocumentCropService {
   DocumentCropService._();
 
-  /// Longest-side cap for the cropped output, to bound memory.
-  static const int _kMaxDim = 2600;
+  /// Longest-side cap for the cropped output, aligned with
+  /// [ScanCaptureProcessor.kMaxCaptureDimension] (`2000 px`) to bound peak
+  /// isolate memory and keep PDF/upload fast-skips active.
+  static const int _kMaxDim = 2000;
 
   /// [corners] are normalized (0..1) in image space, ordered TL, TR, BR, BL.
   /// Returns the new file path, or null on failure.
@@ -102,7 +104,7 @@ class DocumentCropService {
       final color = rectified.numChannels < 3
           ? rectified.convert(numChannels: 3)
           : rectified;
-      await File(outPath).writeAsBytes(img.encodeJpg(color, quality: 95));
+      await File(outPath).writeAsBytes(img.encodeJpg(color, quality: 92));
       return outPath;
     } catch (_) {
       return null;

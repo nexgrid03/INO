@@ -66,7 +66,7 @@ class ScanCaptureProcessor {
               fallbackCorners: liveOutline,
               maxDimension: kMaxCaptureDimension,
             )
-            .timeout(const Duration(seconds: 4), onTimeout: () => null);
+            .timeout(const Duration(seconds: 5), onTimeout: () => null);
         if (nativeResult != null && nativeResult.path.isNotEmpty) {
           sw.stop();
           developer.log(

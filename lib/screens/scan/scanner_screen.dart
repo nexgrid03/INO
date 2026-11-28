@@ -127,6 +127,7 @@ class _ScannerScreenState extends State<ScannerScreen>
 
   List<Offset>? _lastStableCorners;
   DateTime? _lastFocusMeterAt;
+  Offset? _lastFocusPoint;
 
   static const int _kSampleIntervalMs = 70;
   static const int _kNativeEmptyBeforeRecovery = 3;
@@ -309,9 +310,11 @@ class _ScannerScreenState extends State<ScannerScreen>
       orElse: () => cameras.first,
     );
     final isIOS = !kIsWeb && defaultTargetPlatform == TargetPlatform.iOS;
+    // 1080p (veryHigh) on iOS for sharp stills without 12MP BGRA stream copies;
+    // high on Android to keep live YUV analysis fast and memory bounded.
     final controller = CameraController(
       back,
-      ResolutionPreset.high,
+      isIOS ? ResolutionPreset.veryHigh : ResolutionPreset.high,
       enableAudio: false,
       imageFormatGroup:
           isIOS ? ImageFormatGroup.bgra8888 : ImageFormatGroup.yuv420,
@@ -415,6 +418,7 @@ class _ScannerScreenState extends State<ScannerScreen>
   void _resetDetectionState() {
     _docCorners.value = null;
     _lastStableCorners = null;
+    _lastFocusPoint = null;
     _nativeEmptyStreak = 0;
     _lastBlurry = false;
     _lastPoorLighting = false;
@@ -533,8 +537,28 @@ class _ScannerScreenState extends State<ScannerScreen>
         now.difference(_lastFocusMeterAt!) < const Duration(milliseconds: 650)) {
       return;
     }
+    final point = _currentDocumentCenter();
+    if (_lastFocusPoint != null &&
+        _lastFocusMeterAt != null &&
+        (point - _lastFocusPoint!).distance < 0.08 &&
+        now.difference(_lastFocusMeterAt!) < const Duration(seconds: 3)) {
+      return;
+    }
     _lastFocusMeterAt = now;
-    unawaited(_meterOnDocument());
+    _lastFocusPoint = point;
+    unawaited(_meterOnDocument(point: point));
+  }
+
+  Offset _currentDocumentCenter() {
+    final corners = _docCorners.value ?? _lastStableCorners;
+    if (corners != null && corners.length == 4) {
+      final cx =
+          corners.map((c) => c.dx).reduce((a, b) => a + b) / corners.length;
+      final cy =
+          corners.map((c) => c.dy).reduce((a, b) => a + b) / corners.length;
+      return Offset(cx.clamp(0.05, 0.95), cy.clamp(0.05, 0.95));
+    }
+    return const Offset(0.5, 0.5);
   }
 
   void _onFrame(CameraImage image) {
@@ -682,21 +706,15 @@ class _ScannerScreenState extends State<ScannerScreen>
   }
 
   /// Point focus/exposure at the document centre (preview-normalised 0..1).
-  Future<void> _meterOnDocument() async {
+  Future<void> _meterOnDocument({Offset? point}) async {
     final controller = _controller;
     if (controller == null || !controller.value.isInitialized) return;
-    final corners = _docCorners.value ?? _lastStableCorners;
-    Offset point = const Offset(0.5, 0.5);
-    if (corners != null && corners.length == 4) {
-      final cx =
-          corners.map((c) => c.dx).reduce((a, b) => a + b) / corners.length;
-      final cy =
-          corners.map((c) => c.dy).reduce((a, b) => a + b) / corners.length;
-      point = Offset(cx.clamp(0.05, 0.95), cy.clamp(0.05, 0.95));
-    }
+    final target = point ?? _currentDocumentCenter();
+    _lastFocusMeterAt = DateTime.now();
+    _lastFocusPoint = target;
     try {
-      await controller.setFocusPoint(point);
-      await controller.setExposurePoint(point);
+      await controller.setFocusPoint(target);
+      await controller.setExposurePoint(target);
     } catch (_) {}
   }
 
@@ -769,9 +787,16 @@ class _ScannerScreenState extends State<ScannerScreen>
       try {
         await _cameraConfigFuture;
       } catch (_) {}
-      // Meter AF/AE on the document centre using continuous autofocus (avoiding
-      // premature FocusMode.locked hangs/blur on CameraX devices).
-      await _meterOnDocument();
+      // Only trigger a fresh AF sweep if focus hasn't already metered recently;
+      // re-triggering right before takePicture() forces the lens to hunt mid-shot.
+      // Keep continuous autofocus active (avoiding premature FocusMode.locked
+      // hangs/blur on CameraX devices).
+      final needsFreshFocus = _lastFocusMeterAt == null ||
+          DateTime.now().difference(_lastFocusMeterAt!) >
+              const Duration(seconds: 2);
+      if (needsFreshFocus) {
+        await _meterOnDocument();
+      }
 
       await _stopDetection();
       if (!mounted) {
@@ -780,9 +805,9 @@ class _ScannerScreenState extends State<ScannerScreen>
       }
       setState(() => _state = ScannerState.capturing);
 
-      // Short settle gap after stopping the image stream before takePicture.
+      // Give AF time to converge if we just metered, otherwise keep settle brief.
       await Future<void>.delayed(
-        Duration(milliseconds: isIOS ? 100 : 120),
+        Duration(milliseconds: needsFreshFocus ? 280 : (isIOS ? 100 : 120)),
       );
       if (!mounted) return;
       if (!controller.value.isInitialized) {
@@ -1635,6 +1660,8 @@ class _ScannerScreenState extends State<ScannerScreen>
   Future<void> _focusAt(Offset normalized) async {
     final controller = _controller;
     if (controller == null || !controller.value.isInitialized) return;
+    _lastFocusMeterAt = DateTime.now();
+    _lastFocusPoint = normalized;
     try {
       await controller.setFocusMode(FocusMode.auto);
       await controller.setFocusPoint(normalized);
