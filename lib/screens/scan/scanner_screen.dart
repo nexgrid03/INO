@@ -1,19 +1,21 @@
 import 'dart:async';
+import 'dart:developer' as developer;
 import 'dart:io';
 
 import 'package:camera/camera.dart';
 import 'package:document_scan/document_scan.dart' show DetectionSensitivity;
 import 'package:flutter/foundation.dart'
-    show defaultTargetPlatform, kIsWeb, TargetPlatform;
+    show defaultTargetPlatform, kIsWeb, TargetPlatform, visibleForTesting;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 import '../../l10n/app_localizations.dart';
+import '../../models/document_frame_reading.dart';
 import '../../models/scan_models.dart';
 import '../../services/camera_permission_service.dart';
+import '../../services/document_detection_tracker.dart';
 import '../../services/gallery_import_service.dart';
 import '../../services/image_enhancer.dart';
-import '../../services/ios_auto_capture_controller.dart';
 import '../../services/ios_vision_scanner_service.dart';
 import '../../services/live_document_detector.dart';
 import '../../services/native_document_edge_service.dart';
@@ -30,11 +32,12 @@ import 'scan_theme.dart';
 /// The production in-app document scanner matching the high-end reference experience.
 ///
 /// Features:
-/// - Real-time camera preview with automatic document edge detection
+/// - Real-time camera preview with automatic document edge & four-corner detection
 /// - Animated blue boundary overlay with glowing edges and corner ticks (DocumentHighlight)
-/// - Automatic perspective-correct crop & alignment of document edges
+/// - Manual-only shutter capture (user always controls when the photo is taken)
+/// - Automatic perspective-correct crop & alignment applied after manual capture
 /// - Support for both portrait and landscape documents
-/// - Flash, Filters (Original, Enhanced, B&W, Grayscale) and Shutter (Auto/Manual) controls
+/// - Flash and Filters (Original, Enhanced, B&W, Grayscale) controls
 /// - Large circular capture button with state animation
 /// - Seamless multi-page scanning session
 /// - Captured page thumbnail with real-time page count badge
@@ -56,6 +59,12 @@ class ScannerScreen extends StatefulWidget {
   /// Emits the assembled PDF file path and list of individual page paths.
   final void Function(String pdfPath, List<String> pages)? onCompleted;
 
+  /// Clears the cached camera list (for tests or hardware recovery).
+  @visibleForTesting
+  static void clearCameraCache() {
+    _ScannerScreenState._cachedCameras = null;
+  }
+
   @override
   State<ScannerScreen> createState() => _ScannerScreenState();
 }
@@ -64,11 +73,16 @@ enum _Phase { initializing, ready, denied, permanentlyDenied, error }
 
 class _ScannerScreenState extends State<ScannerScreen>
     with WidgetsBindingObserver {
+  /// Session-scoped camera cache so reopening the scanner does not re-enumerate
+  /// every lens via Pigeon/CameraX on every open. Cleared automatically on init
+  /// failure so hardware changes still recover safely.
+  static List<CameraDescription>? _cachedCameras;
+
   CameraController? _controller;
   _Phase _phase = _Phase.initializing;
 
   ScannerState _state = ScannerState.idle;
-  bool _isAutoMode = true;
+  bool _captureInFlight = false; // ensures one shutter tap = strictly one capture
   bool _cropping = false;
   bool _buildingPdf = false;
   bool _captureFlash = false;
@@ -80,54 +94,46 @@ class _ScannerScreenState extends State<ScannerScreen>
   /// Prevents Continue / dispose from double-disposing the camera (iOS crash).
   bool _cameraTeardownStarted = false;
   bool _committing = false;
+  Future<void>? _cameraConfigFuture;
 
   // Multi-page session state
   final List<String> _scannedPages = [];
   /// Default is always full-color original. B&W / grayscale only if user picks them.
   ScanColorMode _activeFilter = ScanColorMode.original;
 
-  // Live document detection — Android uses OpenCV via NativeDocumentEdgeService;
-  // iOS uses Apple's iOS 15+ VNDetectDocumentSegmentationRequest via IosVisionScannerService.
+  // Unified cross-platform live document detection:
+  // - iOS: Apple Vision VNDetectDocumentSegmentationRequest (IosVisionScannerService)
+  // - Android: OpenCV via NativeDocumentEdgeService + LiveDocumentDetector fallback
+  // Both feed DocumentFrameReading into the single shared DocumentDetectionTracker.
   final LiveDocumentDetector _localDetector = LiveDocumentDetector();
   final NativeDocumentEdgeService _nativeEdges = NativeDocumentEdgeService();
-  final IosAutoCaptureController _iosAutoController =
-      IosAutoCaptureController();
+  final DocumentDetectionTracker _tracker = DocumentDetectionTracker();
   bool _iosVisionActive = false;
-  bool _iosLastBlurry = false;
-  bool _iosLastPoorLighting = false;
-  StreamSubscription<NativeEdgeEvent>? _nativeSub;
+  bool _lastBlurry = false;
+  bool _lastPoorLighting = false;
+  StreamSubscription<DocumentFrameReading>? _nativeSub;
   final Stopwatch _throttle = Stopwatch();
   bool _streaming = false;
   bool _useNativeEdges = true;
-  /// Native detector returns upright corners when rotation is applied.
-  bool _nativeUpright = false;
+  int _nativeEmptyStreak = 0;
+  DateTime? _detectionStartedAt;
+  DateTime? _lastNativeEventAt;
+  DateTime? _lastNativeProbeAt;
+  DeviceOrientation? _lastDeviceOrientation;
 
   final ValueNotifier<List<Offset>?> _docCorners =
       ValueNotifier<List<Offset>?>(null);
+  final ValueNotifier<Size?> _analysisSize = ValueNotifier<Size?>(null);
 
   List<Offset>? _lastStableCorners;
-  int _consecutiveMissedFrames = 0;
-  /// Hold the last locked quad across brief detector drops (~1s at 85ms).
-  static const int _kMaxToleratedMissed = 12;
-
-  int _presentFrames = 0;
-  int _absentFrames = 0;
-  DateTime? _stableStart;
-  bool _focusLocked = false;
   DateTime? _lastFocusMeterAt;
   Offset? _lastFocusPoint;
 
   static const int _kSampleIntervalMs = 70;
-  static const int _kConfirmFrames = 2;
-  /// Require several weak frames before dropping a lock - autofocus hunting
-  /// routinely dips confidence for a sample or two without the page leaving.
-  static const int _kLoseFrames = 5;
-  /// Silhouette contrast detects blank pages; keep this reachable for them.
-  static const double _kDetectConfidence = 0.34;
-  static const double _kLoseConfidence = 0.22;
-  static const Duration _kStableDuration = Duration(milliseconds: 420);
-  /// Corner jitter below this (normalised) is treated as hand tremor and ignored.
-  static const double _kCornerDeadband = 0.030;
+  static const int _kNativeEmptyBeforeRecovery = 3;
+  static const Duration _kNativeSilenceRecovery = Duration(milliseconds: 500);
+  static const Duration _kNativeRecoveryProbeInterval =
+      Duration(milliseconds: 300);
 
   @override
   void initState() {
@@ -152,6 +158,7 @@ class _ScannerScreenState extends State<ScannerScreen>
       unawaited(_nativeEdges.dispose());
     }
     _docCorners.dispose();
+    _analysisSize.dispose();
     super.dispose();
   }
 
@@ -195,6 +202,7 @@ class _ScannerScreenState extends State<ScannerScreen>
         state == AppLifecycleState.hidden) {
       _controller = null;
       _streaming = false;
+      _resetDetectionState();
       _teardownCamera(controller);
       if (mounted) setState(() => _state = ScannerState.idle);
     } else if (state == AppLifecycleState.resumed) {
@@ -205,8 +213,10 @@ class _ScannerScreenState extends State<ScannerScreen>
   }
 
   Future<void> _bootstrap() async {
-    if (_isBootstrapping) return;
+    if (_isBootstrapping || _cameraTeardownStarted) return;
     _isBootstrapping = true;
+    final totalSw = Stopwatch()..start();
+    final stageSw = Stopwatch()..start();
     if (mounted) setState(() => _phase = _Phase.initializing);
     try {
       var access = await CameraPermissionService.instance.cameraStatus();
@@ -218,7 +228,9 @@ class _ScannerScreenState extends State<ScannerScreen>
           _isRequestingPermission = false;
         }
       }
-      if (!mounted) return;
+      final permMs = stageSw.elapsedMilliseconds;
+      stageSw.reset();
+      if (!mounted || _cameraTeardownStarted) return;
       if (access == CameraAccess.permanentlyDenied) {
         setState(() => _phase = _Phase.permanentlyDenied);
         return;
@@ -228,50 +240,61 @@ class _ScannerScreenState extends State<ScannerScreen>
         return;
       }
 
-      final cameras = await availableCameras();
-      if (!mounted) return;
+      var usedCachedCameras = _cachedCameras != null && _cachedCameras!.isNotEmpty;
+      var cameras = usedCachedCameras
+          ? _cachedCameras!
+          : await availableCameras();
+      if (cameras.isNotEmpty) {
+        _cachedCameras = List<CameraDescription>.unmodifiable(cameras);
+      }
+      final camerasMs = stageSw.elapsedMilliseconds;
+      stageSw.reset();
+      if (!mounted || _cameraTeardownStarted) return;
       if (cameras.isEmpty) {
         setState(() => _phase = _Phase.error);
         return;
       }
 
-      final back = cameras.firstWhere(
-        (c) => c.lensDirection == CameraLensDirection.back,
-        orElse: () => cameras.first,
-      );
-
-      final isIOS = !kIsWeb && defaultTargetPlatform == TargetPlatform.iOS;
-      // Full-sensor max stills on Android (CameraX keeps analysis fast), and
-      // 1080p (veryHigh) on iOS so stills are sharp without 12MP BGRA stream copies.
-      final controller = CameraController(
-        back,
-        isIOS ? ResolutionPreset.veryHigh : ResolutionPreset.max,
-        enableAudio: false,
-        imageFormatGroup:
-            isIOS ? ImageFormatGroup.bgra8888 : ImageFormatGroup.yuv420,
-      );
-
-      await controller.initialize();
-      if (!mounted) {
+      CameraController? controller;
+      try {
+        controller = await _createAndInitController(cameras);
+      } catch (_) {
+        if (usedCachedCameras && mounted && !_cameraTeardownStarted) {
+          // Cached descriptor may be stale; re-enumerate once cleanly.
+          _cachedCameras = null;
+          usedCachedCameras = false;
+          cameras = await availableCameras();
+          if (cameras.isNotEmpty) {
+            _cachedCameras = List<CameraDescription>.unmodifiable(cameras);
+            controller = await _createAndInitController(cameras);
+          }
+        } else {
+          rethrow;
+        }
+      }
+      final initMs = stageSw.elapsedMilliseconds;
+      if (controller == null) {
+        if (mounted) setState(() => _phase = _Phase.error);
+        return;
+      }
+      if (!mounted || _cameraTeardownStarted) {
         await controller.dispose();
         return;
       }
 
-      try {
-        await controller.setFlashMode(FlashMode.off);
-      } catch (_) {}
-      // Continuous autofocus. Never lock on iOS — locked AF blurs and stutters.
-      try {
-        await controller.setFocusMode(FocusMode.auto);
-        await controller.setFocusPoint(const Offset(0.5, 0.5));
-        await controller.setExposurePoint(const Offset(0.5, 0.5));
-      } catch (_) {}
-      _focusLocked = false;
-      _iosAutoController.reset();
-
+      // Show live camera preview immediately once initialize() finishes; do not
+      // block readiness on sequential AF/AE hardware convergence cycles.
       _controller = controller;
+      _tracker.reset();
       setState(() => _phase = _Phase.ready);
-      _startDetection();
+      totalSw.stop();
+      developer.log(
+        '[perf.scanner] stage=startup cachedCameras=$usedCachedCameras permMs=$permMs camerasMs=$camerasMs initMs=$initMs totalToReadyMs=${totalSw.elapsedMilliseconds}',
+        name: 'perf.scanner',
+      );
+
+      _cameraConfigFuture = _configureCameraDefaults(controller);
+      unawaited(_startDetection());
     } catch (_) {
       if (mounted) setState(() => _phase = _Phase.error);
     } finally {
@@ -279,22 +302,81 @@ class _ScannerScreenState extends State<ScannerScreen>
     }
   }
 
+  Future<CameraController> _createAndInitController(
+    List<CameraDescription> cameras,
+  ) async {
+    final back = cameras.firstWhere(
+      (c) => c.lensDirection == CameraLensDirection.back,
+      orElse: () => cameras.first,
+    );
+    final isIOS = !kIsWeb && defaultTargetPlatform == TargetPlatform.iOS;
+    // 1080p (veryHigh) on iOS for sharp stills without 12MP BGRA stream copies;
+    // high on Android to keep live YUV analysis fast and memory bounded.
+    final controller = CameraController(
+      back,
+      isIOS ? ResolutionPreset.veryHigh : ResolutionPreset.high,
+      enableAudio: false,
+      imageFormatGroup:
+          isIOS ? ImageFormatGroup.bgra8888 : ImageFormatGroup.yuv420,
+    );
+    try {
+      await controller.initialize();
+      return controller;
+    } catch (_) {
+      try {
+        await controller.dispose();
+      } catch (_) {}
+      rethrow;
+    }
+  }
+
+  /// Safely configures flash off and continuous autofocus against [controller]
+  /// after the preview is visible, guarding every step against disposal or
+  /// controller replacement.
+  Future<void> _configureCameraDefaults(CameraController controller) async {
+    bool isStillActive() =>
+        mounted &&
+        !_cameraTeardownStarted &&
+        identical(_controller, controller) &&
+        controller.value.isInitialized;
+
+    if (!isStillActive()) return;
+    try {
+      await controller.setFlashMode(FlashMode.off);
+    } catch (_) {}
+    if (!isStillActive()) return;
+    try {
+      await controller.setFocusMode(FocusMode.auto);
+    } catch (_) {}
+  }
+
   // ---- Real-time Document Detection ---------------------------------------
+
+  DeviceOrientation _effectiveDeviceOrientation(CameraController controller) {
+    return controller.value.lockedCaptureOrientation ??
+        controller.value.deviceOrientation;
+  }
 
   Future<void> _startDetection({bool preserveCaptureLatch = false}) async {
     final controller = _controller;
-    if (controller == null || !controller.value.isInitialized || _streaming) {
+    if (controller == null ||
+        !controller.value.isInitialized ||
+        _streaming ||
+        _cameraTeardownStarted) {
       return;
     }
-    _localDetector.reset();
-    _resetDetectionState(preserveCaptureLatch: preserveCaptureLatch);
+    _resetDetectionState();
+    _detectionStartedAt = DateTime.now();
+    _lastNativeEventAt = null;
+    _lastNativeProbeAt = null;
+    _nativeEmptyStreak = 0;
+    _lastDeviceOrientation = _effectiveDeviceOrientation(controller);
     _throttle
       ..reset()
       ..start();
 
     _iosVisionActive = IosVisionScannerService.instance.isAvailable;
     _useNativeEdges = _iosVisionActive || !_nativeEdges.shouldFallback;
-    _nativeUpright = _iosVisionActive;
     await _nativeSub?.cancel();
     _nativeSub = null;
 
@@ -303,14 +385,15 @@ class _ScannerScreenState extends State<ScannerScreen>
         await _nativeEdges.start(
           sensitivity: DetectionSensitivity.balanced,
         );
-        _nativeUpright = _nativeEdges.cornersAreUpright;
-        _nativeSub = _nativeEdges.events.listen(_onNativeEdge);
+        _nativeSub = _nativeEdges.readings.listen(_onNativeReading);
       } catch (_) {
         _useNativeEdges = false;
-        _nativeUpright = false;
       }
     }
 
+    if (!mounted || !identical(_controller, controller) || _cameraTeardownStarted) {
+      return;
+    }
     try {
       await controller.startImageStream(_onFrame);
       _streaming = true;
@@ -332,80 +415,73 @@ class _ScannerScreenState extends State<ScannerScreen>
     }
   }
 
-  void _resetDetectionState({bool preserveCaptureLatch = false}) {
-    _presentFrames = 0;
-    _absentFrames = 0;
-    _stableStart = null;
+  void _resetDetectionState() {
     _docCorners.value = null;
     _lastStableCorners = null;
-    _consecutiveMissedFrames = 0;
-    _iosLastBlurry = false;
-    _iosLastPoorLighting = false;
-    _iosAutoController.reset(preserveCaptureLatch: preserveCaptureLatch);
+    _lastFocusPoint = null;
+    _nativeEmptyStreak = 0;
+    _lastBlurry = false;
+    _lastPoorLighting = false;
+    _tracker.reset();
+    _localDetector.reset();
     _nativeEdges.resetStabilizer();
-    _setFocusLocked(false);
   }
 
-  void _onNativeEdge(NativeEdgeEvent event) {
+  void _updateAnalysisSize(Size? size) {
+    if (size == null || size.isEmpty) return;
+    final current = _analysisSize.value;
+    if (current != null &&
+        (current.width - size.width).abs() < 1.0 &&
+        (current.height - size.height).abs() < 1.0) {
+      return;
+    }
+    _analysisSize.value = size;
+  }
+
+  void _onNativeReading(DocumentFrameReading reading) {
     if (!mounted || _phase != _Phase.ready) return;
     if (_state == ScannerState.capturing || _state == ScannerState.success) {
       return;
     }
-    if (event.failed) {
+    if (reading.isUnavailable) {
       _useNativeEdges = false;
-      _nativeUpright = false;
+      return;
+    }
+    if (reading.isSkippedBusy) {
+      // Explicit backpressure skip — never increment `_nativeEmptyStreak` or
+      // penalize missed-frame counters.
+      _applyTrackingDecision(_tracker.addReading(reading));
       return;
     }
 
-    final corners = event.corners;
-    final present =
-        event.present && corners != null && corners.length == 4;
+    _lastNativeEventAt = DateTime.now();
+    _updateAnalysisSize(reading.frameSize);
 
-    final bool steady = present && event.confidence >= 0.45;
-    final confidence = present
-        ? (event.confidence < 0.55 ? 0.55 : event.confidence)
-        : 0.0;
-    _handleSignal(confidence, steady);
-    if (present) {
-      _applyCorners(corners);
-    } else {
-      _handleMissedDetection();
+    if (reading.isDetected) {
+      _nativeEmptyStreak = 0;
+      _localDetector.reset();
+      _applyTrackingDecision(_tracker.addReading(reading));
+      return;
+    }
+
+    _nativeEmptyStreak++;
+    // Once native OpenCV reports consecutive empty frames, `_onFrame` owns
+    // feeding `_tracker` via the local fallback (both hits AND misses) so the
+    // two engines never race on missed-frame counts.
+    if (_nativeEmptyStreak < _kNativeEmptyBeforeRecovery) {
+      _applyTrackingDecision(_tracker.addReading(reading));
     }
   }
 
-  /// Native iOS Vision path: runs `VNDetectDocumentSegmentationRequest` +
-  /// Laplacian blur & exposure quality checks, then feeds [IosAutoCaptureController]
-  /// for rock-steady blue boundaries and reliable auto-capture.
-  Future<void> _processIosVisionFrame(
-    CameraImage image,
-    int sensorOrientation,
-  ) async {
-    final result = await IosVisionScannerService.instance.detectFrame(
-      image,
-      sensorOrientation: sensorOrientation,
-    );
-    if (!mounted || !_streaming || _phase != _Phase.ready) return;
-    if (_state == ScannerState.capturing || _state == ScannerState.success) {
-      return;
-    }
+  void _applyTrackingDecision(DocumentTrackingDecision decision) {
+    if (decision.isSkippedBusy || decision.isUnavailable) return;
 
-    // If the native iOS channel is unavailable (e.g. simulator/test), fall back cleanly.
-    if (!IosVisionScannerService.instance.isAvailable) {
-      _iosVisionActive = false;
-      _useNativeEdges = false;
-      _nativeUpright = false;
-      return;
-    }
+    final qualityChanged = _lastBlurry != decision.isBlurry ||
+        _lastPoorLighting != decision.isPoorLighting;
+    _lastBlurry = decision.isBlurry;
+    _lastPoorLighting = decision.isPoorLighting;
 
-    final decision = _iosAutoController.addFrame(
-      result,
-      autoCaptureEnabled: _isAutoMode,
-    );
-
-    _iosLastBlurry = decision.isBlurry;
-    _iosLastPoorLighting = decision.isPoorLighting;
-
-    if (decision.corners != null && decision.corners!.length == 4) {
+    if (decision.hasActiveDocument) {
       _docCorners.value = decision.corners;
       _lastStableCorners = decision.corners;
       _meterOnDocumentThrottled();
@@ -414,15 +490,45 @@ class _ScannerScreenState extends State<ScannerScreen>
       _lastStableCorners = null;
     }
 
-    switch (decision.phase) {
-      case IosCapturePhase.searching:
-        _enter(ScannerState.idle);
-      case IosCapturePhase.stabilizing:
-      case IosCapturePhase.cooldown:
-        _enter(ScannerState.documentDetected);
-      case IosCapturePhase.readyToCapture:
-        _enter(ScannerState.readyToScan, triggerAutoCapture: decision.shouldAutoCapture);
+    if (_state != decision.state) {
+      _enter(decision.state);
+    } else if (qualityChanged && mounted) {
+      setState(() {});
     }
+  }
+
+  /// Native iOS Vision path: runs `VNDetectDocumentSegmentationRequest` +
+  /// Laplacian blur & exposure quality checks, returning a shared
+  /// [DocumentFrameReading] into the unified [_tracker].
+  Future<void> _processIosVisionFrame(
+    CameraImage image, {
+    required int sensorOrientation,
+    required DeviceOrientation deviceOrientation,
+    required bool isFrontCamera,
+  }) async {
+    final reading = await IosVisionScannerService.instance.detectFrameReading(
+      image,
+      sensorOrientation: sensorOrientation,
+      deviceOrientation: deviceOrientation,
+      isFrontCamera: isFrontCamera,
+    );
+    if (!mounted || !_streaming || _phase != _Phase.ready) return;
+    if (_state == ScannerState.capturing || _state == ScannerState.success) {
+      return;
+    }
+
+    if (reading.isUnavailable || !IosVisionScannerService.instance.isAvailable) {
+      _iosVisionActive = false;
+      _useNativeEdges = false;
+      return;
+    }
+    if (reading.isSkippedBusy) {
+      // Busy native Vision slot — preserve current boundary & stability.
+      return;
+    }
+
+    _updateAnalysisSize(reading.frameSize);
+    _applyTrackingDecision(_tracker.addReading(reading));
   }
 
   void _meterOnDocumentThrottled() {
@@ -461,165 +567,123 @@ class _ScannerScreenState extends State<ScannerScreen>
       return;
     }
 
+    final controller = _controller;
+    if (controller == null || !controller.value.isInitialized) return;
+
+    // Reset tracking cleanly across portrait <-> landscape transitions on BOTH
+    // iOS and Android before processing the frame.
+    final devOrientation = _effectiveDeviceOrientation(controller);
+    if (_lastDeviceOrientation != null &&
+        _lastDeviceOrientation != devOrientation) {
+      _lastDeviceOrientation = devOrientation;
+      _resetDetectionState();
+      _enter(ScannerState.idle);
+    } else {
+      _lastDeviceOrientation ??= devOrientation;
+    }
+
+    final sensorOrientation = controller.description.sensorOrientation;
+    final isFrontCamera =
+        controller.description.lensDirection == CameraLensDirection.front;
+
     // iOS native Vision path (VNDetectDocumentSegmentationRequest).
     if (_iosVisionActive) {
       if (_throttle.elapsedMilliseconds < 65) return;
       _throttle.reset();
-      final sensorOrientation =
-          _controller?.description.sensorOrientation ?? 90;
-      unawaited(_processIosVisionFrame(image, sensorOrientation));
+      unawaited(
+        _processIosVisionFrame(
+          image,
+          sensorOrientation: sensorOrientation,
+          deviceOrientation: devOrientation,
+          isFrontCamera: isFrontCamera,
+        ),
+      );
       return;
     }
 
     if (_throttle.elapsedMilliseconds < _kSampleIntervalMs) return;
     _throttle.reset();
 
+    final rotDeg = NativeDocumentEdgeService.computeAndroidFrameRotation(
+      width: image.width,
+      height: image.height,
+      sensorOrientation: sensorOrientation,
+      deviceOrientation: devOrientation,
+      isFrontCamera: isFrontCamera,
+    );
+    final quarterTurns = (rotDeg ~/ 90) % 4;
+    final swapped = quarterTurns % 2 == 1;
+    final uprightSize = Size(
+      (swapped ? image.height : image.width).toDouble(),
+      (swapped ? image.width : image.height).toDouble(),
+    );
+    _updateAnalysisSize(uprightSize);
+
     if (_useNativeEdges && !_nativeEdges.shouldFallback) {
-      final controller = _controller;
-      _nativeEdges.pushFrame(
-        image,
-        sensorOrientation: controller?.description.sensorOrientation ?? 90,
-      );
-      return;
+      final now = DateTime.now();
+      final lastActivity = _lastNativeEventAt ?? _detectionStartedAt ?? now;
+      final nativeSilent =
+          now.difference(lastActivity) >= _kNativeSilenceRecovery;
+      final inRecovery =
+          _nativeEmptyStreak >= _kNativeEmptyBeforeRecovery || nativeSilent;
+
+      if (!inRecovery) {
+        // Primary native OpenCV path — do not run Dart fallback on every frame.
+        _nativeEdges.pushFrame(
+          image,
+          sensorOrientation: sensorOrientation,
+          deviceOrientation: devOrientation,
+          isFrontCamera: isFrontCamera,
+        );
+        return;
+      }
+
+      // While local recovery is active, probe native OpenCV at a low cadence so
+      // it can cleanly reclaim (with full tracker revalidation) when ready.
+      if (_lastNativeProbeAt == null ||
+          now.difference(_lastNativeProbeAt!) >= _kNativeRecoveryProbeInterval) {
+        _lastNativeProbeAt = now;
+        _nativeEdges.pushFrame(
+          image,
+          sensorOrientation: sensorOrientation,
+          deviceOrientation: devOrientation,
+          isFrontCamera: isFrontCamera,
+        );
+      }
     }
 
-    // Local silhouette fallback when native edge engine is unavailable.
+    // Local fallback detector (when native OpenCV is unavailable or empty).
     final signal = _localDetector.analyze(image);
-    _handleSignal(signal.confidence, signal.steady);
     final rawCorners = signal.corners;
+    final DocumentFrameReading reading;
     if (rawCorners != null && rawCorners.length == 4) {
-      _applyCorners(rawCorners);
-    } else {
-      _handleMissedDetection();
-    }
-  }
-
-  void _applyCorners(List<Offset> rawCorners) {
-    _consecutiveMissedFrames = 0;
-    final shouldShow = switch (_state) {
-      ScannerState.detecting ||
-      ScannerState.documentDetected ||
-      ScannerState.readyToScan =>
-        true,
-      _ => false,
-    };
-
-    if (!shouldShow) {
-      _handleMissedDetection();
-      return;
-    }
-
-    final ordered = LiveDocumentDetector.orderClockwise(rawCorners);
-    final prev = _docCorners.value ?? _lastStableCorners;
-
-    if (_state == ScannerState.readyToScan &&
-        prev != null &&
-        prev.length == 4) {
-      final aligned = LiveDocumentDetector.alignCorners(prev, ordered);
-      double totalDist = 0;
-      for (int i = 0; i < 4; i++) {
-        totalDist += (aligned[i] - prev[i]).distance;
-      }
-      if (totalDist / 4.0 < 0.065) {
-        if (_docCorners.value == null) {
-          _docCorners.value = prev;
-        }
-        return;
-      }
-      _stableStart = null;
-      _setFocusLocked(false);
-      _enter(ScannerState.documentDetected);
-    }
-
-    if (prev != null && prev.length == 4) {
-      final aligned = LiveDocumentDetector.alignCorners(prev, ordered);
-      double totalDist = 0;
-      for (int i = 0; i < 4; i++) {
-        totalDist += (aligned[i] - prev[i]).distance;
-      }
-      final avgDist = totalDist / 4.0;
-      if (avgDist < _kCornerDeadband) {
-        if (_docCorners.value == null) {
-          _docCorners.value = prev;
-        }
-        return;
-      }
-      final isIOS = !kIsWeb && defaultTargetPlatform == TargetPlatform.iOS;
-      final double alpha = isIOS ? 0.35 : (avgDist * 2.0).clamp(0.12, 0.45);
-      final smoothed = [
-        for (int i = 0; i < 4; i++) Offset.lerp(prev[i], aligned[i], alpha)!,
+      final uprightCorners = [
+        for (final c in rawCorners)
+          rotateSensorPoint(
+            c,
+            quarterTurns: quarterTurns,
+            mirror: false,
+          ),
       ];
-      _docCorners.value = smoothed;
-      _lastStableCorners = smoothed;
+      reading = DocumentFrameReading.detected(
+        corners: uprightCorners,
+        source: DocumentDetectionSource.localFallback,
+        frameSize: uprightSize,
+        appliedRotationDegrees: rotDeg,
+        confidence: signal.confidence,
+      );
     } else {
-      _docCorners.value = ordered;
-      _lastStableCorners = ordered;
+      reading = DocumentFrameReading.empty(
+        source: DocumentDetectionSource.localFallback,
+        frameSize: uprightSize,
+        appliedRotationDegrees: rotDeg,
+      );
     }
+
+    _applyTrackingDecision(_tracker.addReading(reading));
   }
 
-  void _handleMissedDetection() {
-    _consecutiveMissedFrames++;
-    // Keep the last stable quad on screen across transient drops so the
-    // border does not blink off while the camera re-focuses.
-    if (_consecutiveMissedFrames >= _kMaxToleratedMissed) {
-      _docCorners.value = null;
-    }
-  }
-
-  void _handleSignal(double confidence, bool steady) {
-    final bool present = confidence >= _kDetectConfidence;
-    final bool stillPresent = confidence >= _kLoseConfidence;
-
-    switch (_state) {
-      case ScannerState.idle:
-      case ScannerState.detecting:
-        if (present) {
-          _presentFrames++;
-          _absentFrames = 0;
-          if (_presentFrames >= _kConfirmFrames) {
-            _presentFrames = 0;
-            _enter(ScannerState.documentDetected);
-          } else {
-            _enter(ScannerState.detecting);
-          }
-        } else {
-          _presentFrames = 0;
-          _enter(ScannerState.idle);
-        }
-
-      case ScannerState.documentDetected:
-      case ScannerState.readyToScan:
-        if (!stillPresent) {
-          _absentFrames++;
-          if (_absentFrames >= _kLoseFrames) {
-            _resetDetectionState();
-            _enter(ScannerState.idle);
-          }
-          return;
-        }
-        _absentFrames = 0;
-        if (steady) {
-          _stableStart ??= DateTime.now();
-          if (DateTime.now().difference(_stableStart!) >= _kStableDuration) {
-            _enter(ScannerState.readyToScan);
-          }
-        } else {
-          // Brief shake while locked: keep the ready outline. A real reframe
-          // is handled in `_onFrame` via corner displacement.
-          if (_state == ScannerState.readyToScan && _focusLocked) {
-            return;
-          }
-          _stableStart = null;
-          _enter(ScannerState.documentDetected);
-        }
-
-      case ScannerState.capturing:
-      case ScannerState.success:
-        break;
-    }
-  }
-
-  void _enter(ScannerState next, {bool? triggerAutoCapture}) {
+  void _enter(ScannerState next) {
     if (_state == next || !mounted) return;
     final prev = _state;
     final bool newDetection = next == ScannerState.documentDetected &&
@@ -629,24 +693,15 @@ class _ScannerScreenState extends State<ScannerScreen>
       _state = next;
     });
 
-    final isIOS = !kIsWeb && defaultTargetPlatform == TargetPlatform.iOS;
+    // Keep continuous autofocus active on both Android & iOS (locking AF early
+    // on Android blurred pages as users adjusted framing and broke detection).
     if (newDetection) {
       HapticFeedback.selectionClick();
-      // Meter on the page. Lock optics on Android only — iOS lock causes lag.
-      _meterOnDocument();
-      if (!isIOS) _setFocusLocked(true);
+      unawaited(_meterOnDocument());
     } else if (next == ScannerState.readyToScan) {
+      // Visual alignment confirmation + AF metering only; capture is strictly manual.
       HapticFeedback.lightImpact();
-      _meterOnDocument();
-      if (!isIOS) _setFocusLocked(true);
-      final shouldFire = triggerAutoCapture ?? _isAutoMode;
-      if (shouldFire &&
-          _state != ScannerState.capturing &&
-          _state != ScannerState.success) {
-        _capturePressed(isAutoTrigger: true);
-      }
-    } else if (next == ScannerState.idle || next == ScannerState.detecting) {
-      if (!isIOS) _setFocusLocked(false);
+      unawaited(_meterOnDocument());
     }
   }
 
@@ -661,30 +716,6 @@ class _ScannerScreenState extends State<ScannerScreen>
       await controller.setFocusPoint(target);
       await controller.setExposurePoint(target);
     } catch (_) {}
-  }
-
-  Future<void> _setFocusLocked(bool locked) async {
-    if (_focusLocked == locked) return;
-    // iOS: keep continuous AF — locking freezes/blurs and makes the UI stutter.
-    if (!kIsWeb && defaultTargetPlatform == TargetPlatform.iOS) {
-      await _meterOnDocument();
-      _focusLocked = false;
-      return;
-    }
-    final controller = _controller;
-    if (controller == null || !controller.value.isInitialized) return;
-    try {
-      if (locked) {
-        await _meterOnDocument();
-        await controller.setFocusMode(FocusMode.locked);
-      } else {
-        await controller.setFocusMode(FocusMode.auto);
-      }
-      _focusLocked = locked;
-    } catch (_) {
-      // Some devices reject lock; leave autofocus running.
-      _focusLocked = false;
-    }
   }
 
   // ---- Controls & Actions -------------------------------------------------
@@ -715,9 +746,10 @@ class _ScannerScreenState extends State<ScannerScreen>
         _ => AppLocalizations.of(context).t('off'),
       };
 
-  Future<void> _capturePressed({bool isAutoTrigger = false}) async {
+  Future<void> _capturePressed() async {
     final controller = _controller;
-    if (_phase != _Phase.ready ||
+    if (_captureInFlight ||
+        _phase != _Phase.ready ||
         controller == null ||
         !controller.value.isInitialized ||
         _state == ScannerState.capturing ||
@@ -725,20 +757,22 @@ class _ScannerScreenState extends State<ScannerScreen>
       return;
     }
 
+    _captureInFlight = true;
+    final totalSw = Stopwatch()..start();
+    final stageSw = Stopwatch()..start();
     final isIOS = !kIsWeb && defaultTargetPlatform == TargetPlatform.iOS;
 
-    // Freeze the border the user saw. Manual capture ALWAYS works independently
-    // even if no live border is currently locked; auto-capture requires a lock.
-    final outline = List<Offset>.from(
-      _docCorners.value ?? _lastStableCorners ?? const <Offset>[],
-    );
+    // Freeze the currently detected border (only while detection is actively
+    // visible/locked) for post-capture crop — never reuse a stale outline.
+    final hasActiveDetection = _docCorners.value != null ||
+        _state == ScannerState.documentDetected ||
+        _state == ScannerState.readyToScan;
+    final outline = hasActiveDetection
+        ? List<Offset>.from(
+            _docCorners.value ?? _lastStableCorners ?? const <Offset>[],
+          )
+        : const <Offset>[];
     final captureOutline = outline.length == 4 ? outline : null;
-    if (isIOS && isAutoTrigger && captureOutline == null) {
-      return;
-    }
-    if (isIOS) {
-      _iosAutoController.markCaptured(captureOutline);
-    }
     HapticFeedback.mediumImpact();
     if (captureOutline != null) {
       _docCorners.value = captureOutline;
@@ -748,26 +782,29 @@ class _ScannerScreenState extends State<ScannerScreen>
     // Keep lifecycle from disposing the camera mid-shutter (critical on iOS).
     _blockBootstrap = true;
 
-    // Only trigger a fresh AF sweep if focus hasn't already metered recently;
-    // re-triggering right before takePicture() forces the lens to hunt mid-shot.
-    final needsFreshFocus = _lastFocusMeterAt == null ||
-        DateTime.now().difference(_lastFocusMeterAt!) >
-            const Duration(seconds: 2);
-    if (needsFreshFocus) {
-      await _meterOnDocument();
-    }
-    if (!isIOS) {
-      await _setFocusLocked(true);
-    }
-
-    await _stopDetection();
-    if (!mounted) {
-      _blockBootstrap = false;
-      return;
-    }
-    setState(() => _state = ScannerState.capturing);
-
     try {
+      // Ensure any initial flash/AF configuration finishes before capture.
+      try {
+        await _cameraConfigFuture;
+      } catch (_) {}
+      // Only trigger a fresh AF sweep if focus hasn't already metered recently;
+      // re-triggering right before takePicture() forces the lens to hunt mid-shot.
+      // Keep continuous autofocus active (avoiding premature FocusMode.locked
+      // hangs/blur on CameraX devices).
+      final needsFreshFocus = _lastFocusMeterAt == null ||
+          DateTime.now().difference(_lastFocusMeterAt!) >
+              const Duration(seconds: 2);
+      if (needsFreshFocus) {
+        await _meterOnDocument();
+      }
+
+      await _stopDetection();
+      if (!mounted) {
+        _blockBootstrap = false;
+        return;
+      }
+      setState(() => _state = ScannerState.capturing);
+
       // Give AF time to converge if we just metered, otherwise keep settle brief.
       await Future<void>.delayed(
         Duration(milliseconds: needsFreshFocus ? 280 : (isIOS ? 100 : 120)),
@@ -776,9 +813,13 @@ class _ScannerScreenState extends State<ScannerScreen>
       if (!controller.value.isInitialized) {
         throw StateError('camera not ready');
       }
+      final afStopMs = stageSw.elapsedMilliseconds;
+      stageSw.reset();
 
       setState(() => _captureFlash = true);
       final file = await controller.takePicture();
+      final takePicMs = stageSw.elapsedMilliseconds;
+      stageSw.reset();
       if (!mounted) return;
       HapticFeedback.mediumImpact();
       setState(() {
@@ -788,6 +829,8 @@ class _ScannerScreenState extends State<ScannerScreen>
 
       // Copy off the volatile camera temp path before heavy processing.
       final stablePath = await _persistCapture(file.path);
+      final persistMs = stageSw.elapsedMilliseconds;
+      stageSw.reset();
 
       setState(() => _cropping = true);
       String processed;
@@ -810,12 +853,20 @@ class _ScannerScreenState extends State<ScannerScreen>
       } finally {
         if (mounted) setState(() => _cropping = false);
       }
+      final processMs = stageSw.elapsedMilliseconds;
+      stageSw.reset();
 
       // Color by default. Only B&W / grayscale / enhanced when user picked them.
       if (_activeFilter != ScanColorMode.original) {
         processed =
             await ImageEnhancer.applyColorMode(processed, _activeFilter);
       }
+      final filterMs = stageSw.elapsedMilliseconds;
+      totalSw.stop();
+      developer.log(
+        '[perf.capture] stage=capture hadLiveOutline=${captureOutline != null} filter=${_activeFilter.name} afStopMs=$afStopMs takePicMs=$takePicMs persistMs=$persistMs processMs=$processMs filterMs=$filterMs totalMs=${totalSw.elapsedMilliseconds}',
+        name: 'perf.capture',
+      );
 
       if (!mounted) return;
 
@@ -852,6 +903,8 @@ class _ScannerScreenState extends State<ScannerScreen>
       } else {
         _startDetection(preserveCaptureLatch: false);
       }
+    } finally {
+      _captureInFlight = false;
     }
   }
 
@@ -870,21 +923,13 @@ class _ScannerScreenState extends State<ScannerScreen>
     }
   }
 
-  int get _sensorQuarterTurns {
-    final controller = _controller;
-    if (controller == null) return 1;
-    return outlineQuarterTurns(
-      streamMatchesPreview:
-          !kIsWeb && defaultTargetPlatform == TargetPlatform.iOS,
-      sensorOrientation: controller.description.sensorOrientation,
-    );
-  }
+  /// All active detectors (iOS Vision, Android OpenCV, and Android local
+  /// recovery) normalize corners into upright display space before publishing
+  /// to `_docCorners`, so neither the overlay nor still crop applies an extra
+  /// sensor turn.
+  int get _overlayQuarterTurns => 0;
 
-  /// Overlay / crop turns for the active detector coordinate space.
-  int get _overlayQuarterTurns =>
-      (_useNativeEdges && _nativeUpright) ? 0 : _sensorQuarterTurns;
-
-  int get _cropQuarterTurns => _overlayQuarterTurns;
+  int get _cropQuarterTurns => 0;
 
   Future<void> _galleryPressed() async {
     setState(() => _blockBootstrap = true);
@@ -917,7 +962,7 @@ class _ScannerScreenState extends State<ScannerScreen>
         File(removed).deleteSync();
       } catch (_) {}
     });
-    _iosAutoController.reset();
+    _tracker.reset();
     HapticFeedback.selectionClick();
     _snack('Last page discarded. Ready to retake.');
     _startDetection();
@@ -934,7 +979,7 @@ class _ScannerScreenState extends State<ScannerScreen>
         File(path).deleteSync();
       } catch (_) {}
     }
-    _iosAutoController.reset();
+    _tracker.reset();
     HapticFeedback.mediumImpact();
     _snack('Scans discarded');
     _startDetection();
@@ -1261,22 +1306,18 @@ class _ScannerScreenState extends State<ScannerScreen>
     HapticFeedback.mediumImpact();
 
     final isIOS = !kIsWeb && defaultTargetPlatform == TargetPlatform.iOS;
-    if (isIOS) {
-      // Freeze camera and detection immediately on iPhone when tapping Done
-      await _stopDetection();
-    }
-
     _blockBootstrap = true;
     setState(() => _buildingPdf = true);
 
     try {
-      // Freeze camera before heavy PDF work — prevents iOS jetsam/exit.
+      // Stop live stream once before heavy PDF work — prevents iOS jetsam/exit
+      // and avoids redundant double stop calls.
       await _stopDetection();
       final pdfPath = await ScanPdfService.instance.buildPdf(_scannedPages);
       if (!mounted) return;
       setState(() => _buildingPdf = false);
 
-      // Preview pops with the PDF path on Continue; null = back / add pages.
+      // Preview pops with the PDF path on Continue; null = Back / Add Page / Discard.
       final committed = await Navigator.of(context).push<String>(
         MaterialPageRoute(
           builder: (ctx) => ScanPdfPreviewScreen(
@@ -1299,14 +1340,9 @@ class _ScannerScreenState extends State<ScannerScreen>
               if (ctx.mounted) Navigator.of(ctx).pop();
               _discardAllScans();
             },
-            onAddMorePages: () {
-              _blockBootstrap = false;
-              if (_controller == null || !_controller!.value.isInitialized) {
-                _bootstrap();
-              } else {
-                _startDetection();
-              }
-            },
+            // Add Page pops the preview route; `_resumeAfterPreview` below
+            // uniformly restarts live detection once for all return paths.
+            onAddMorePages: () {},
           ),
         ),
       );
@@ -1320,18 +1356,30 @@ class _ScannerScreenState extends State<ScannerScreen>
         await _safeCommitResult(committed);
         return;
       }
-      // Returned from preview without continuing — allow camera again.
-      if (mounted) _blockBootstrap = false;
+      // Returned from preview (AppBar Back, Android system Back, iOS swipe-back,
+      // Add Page, or Discard) — unlock lifecycle and resume detection cleanly once.
+      if (mounted) {
+        _blockBootstrap = false;
+        await _resumeAfterPreview();
+      }
     } catch (e) {
       if (!mounted) return;
       setState(() => _buildingPdf = false);
       _blockBootstrap = false;
       _snack('Failed to generate PDF: $e');
-      if (_controller == null || !_controller!.value.isInitialized) {
-        _bootstrap();
-      } else {
-        _startDetection();
-      }
+      await _resumeAfterPreview();
+    }
+  }
+
+  /// Safely restores the camera preview and live detection once after returning
+  /// from [ScanPdfPreviewScreen] without double-initializing the camera.
+  Future<void> _resumeAfterPreview() async {
+    if (!mounted || _cameraTeardownStarted || _committing) return;
+    final cam = _controller;
+    if (cam == null || !cam.value.isInitialized) {
+      await _bootstrap();
+    } else if (!_streaming) {
+      await _startDetection();
     }
   }
 
@@ -1398,24 +1446,22 @@ class _ScannerScreenState extends State<ScannerScreen>
 
   String _statusBubbleText(AppLocalizations l10n) {
     if (_state == ScannerState.capturing) {
-      return 'Scanning... hold steady';
+      return 'Capturing…';
     }
     if (_state == ScannerState.success) {
       return 'Page captured';
     }
     if (_state == ScannerState.readyToScan) {
-      return _isAutoMode
-          ? 'Scanning... hold steady'
-          : 'Hold steady to capture';
+      return 'Document aligned • Tap shutter to capture';
     }
     if (_state == ScannerState.documentDetected) {
-      if (_iosVisionActive && _iosLastPoorLighting) {
-        return 'Adjust lighting and hold steady';
+      if (_lastPoorLighting) {
+        return 'Adjust lighting and tap shutter';
       }
-      if (_iosVisionActive && _iosLastBlurry) {
-        return 'Focusing... hold steady';
+      if (_lastBlurry) {
+        return 'Hold steady and tap shutter';
       }
-      return 'Scanning... hold steady';
+      return 'Document detected • Tap shutter to capture';
     }
     if (_scannedPages.isNotEmpty) {
       return '${_scannedPages.length} ${_scannedPages.length == 1 ? 'page' : 'pages'} scanned • Position next page or tap Done';
@@ -1496,8 +1542,14 @@ class _ScannerScreenState extends State<ScannerScreen>
                         ],
                       ),
                       const SizedBox(height: 12),
-                      _InstructionPill(
-                        message: _statusBubbleText(l10n),
+                      Visibility(
+                        visible: !_showPageSavedToast,
+                        maintainSize: true,
+                        maintainAnimation: true,
+                        maintainState: true,
+                        child: ScannerStatusPill(
+                          message: _statusBubbleText(l10n),
+                        ),
                       ),
                     ],
                   ),
@@ -1521,30 +1573,20 @@ class _ScannerScreenState extends State<ScannerScreen>
                   ),
                 ),
                 padding: EdgeInsets.fromLTRB(24, 20, 24, bottomInset > 0 ? bottomInset + 10 : 26),
-                child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    ScanControls(
-                      onGallery: _galleryPressed,
-                      onCapture: _capturePressed,
-                      onToggleFlash: _cycleFlash,
-                      flashIcon: _flashIcon,
-                      flashLabel: _flashLabel,
-                      flashActive: _flash != 0,
-                      captureState: _captureButtonState,
-                      scannedPages: _scannedPages,
-                      onTapThumbnail: _showPagesManager,
-                      onRetake: _retakeLastPage,
-                      onFinishScanning: _finishScanning,
-                      onToggleFilter: _showFilterSelector,
-                      activeFilter: _activeFilter,
-                    ),
-                    const SizedBox(height: 16),
-                    _AutoManualToggle(
-                      isAuto: _isAutoMode,
-                      onChanged: (isAuto) => setState(() => _isAutoMode = isAuto),
-                    ),
-                  ],
+                child: ScanControls(
+                  onGallery: _galleryPressed,
+                  onCapture: _capturePressed,
+                  onToggleFlash: _cycleFlash,
+                  flashIcon: _flashIcon,
+                  flashLabel: _flashLabel,
+                  flashActive: _flash != 0,
+                  captureState: _captureButtonState,
+                  scannedPages: _scannedPages,
+                  onTapThumbnail: _showPagesManager,
+                  onRetake: _retakeLastPage,
+                  onFinishScanning: _finishScanning,
+                  onToggleFilter: _showFilterSelector,
+                  activeFilter: _activeFilter,
                 ),
               ),
             ),
@@ -1632,33 +1674,35 @@ class _ScannerScreenState extends State<ScannerScreen>
     if (controller == null || !controller.value.isInitialized) {
       return const SizedBox.shrink();
     }
-    return DocumentHighlight(
-      corners: _docCorners,
-      state: _overlayState,
-      sourceSize: _previewDisplaySize(controller),
-      quarterTurns: _overlayQuarterTurns,
-      mirror: controller.description.lensDirection == CameraLensDirection.front,
+    return ValueListenableBuilder<CameraValue>(
+      valueListenable: controller,
+      builder: (context, value, _) {
+        final orientation =
+            value.lockedCaptureOrientation ?? value.deviceOrientation;
+        final previewDisplaySize = previewDisplaySizeForOrientation(
+          previewSize: value.previewSize,
+          deviceOrientation: orientation,
+        );
+        return ValueListenableBuilder<Size?>(
+          valueListenable: _analysisSize,
+          builder: (context, analysisSize, _) {
+            return DocumentHighlight(
+              corners: _docCorners,
+              state: _overlayState,
+              sourceSize: previewDisplaySize,
+              analysisSize: analysisSize,
+              quarterTurns: _overlayQuarterTurns,
+              mirror: controller.description.lensDirection ==
+                  CameraLensDirection.front,
+            );
+          },
+        );
+      },
     );
   }
 
-  Size _previewDisplaySize(CameraController controller) {
-    final preview = controller.value.previewSize;
-    if (preview == null) return const Size(1, 1);
-    // Matches `_CoverCameraPreview`'s swapped FittedBox when the overlay is
-    // already in upright space, or when the sensor buffer needs a 90° turn.
-    final turns = _overlayQuarterTurns;
-    if (_useNativeEdges && _nativeUpright) {
-      return Size(preview.height, preview.width);
-    }
-    return (turns % 2 == 1)
-        ? Size(preview.height, preview.width)
-        : Size(preview.width, preview.height);
-  }
-
   ScanOverlayState get _overlayState => switch (_state) {
-        ScannerState.detecting ||
-        ScannerState.documentDetected =>
-          ScanOverlayState.detected,
+        ScannerState.documentDetected => ScanOverlayState.detected,
         ScannerState.readyToScan => ScanOverlayState.ready,
         _ => ScanOverlayState.idle,
       };
@@ -1682,15 +1726,22 @@ class _CoverCameraPreview extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return LayoutBuilder(
-      builder: (context, constraints) {
+    return ValueListenableBuilder<CameraValue>(
+      valueListenable: controller,
+      builder: (context, value, _) {
+        final orientation =
+            value.lockedCaptureOrientation ?? value.deviceOrientation;
+        final displaySize = previewDisplaySizeForOrientation(
+          previewSize: value.previewSize,
+          deviceOrientation: orientation,
+        );
         return ClipRect(
           child: SizedBox.expand(
             child: FittedBox(
               fit: BoxFit.cover,
               child: SizedBox(
-                width: controller.value.previewSize?.height ?? 1,
-                height: controller.value.previewSize?.width ?? 1,
+                width: displaySize.width,
+                height: displaySize.height,
                 child: CameraPreview(controller),
               ),
             ),
@@ -1841,8 +1892,9 @@ class _BuildingPdfScrim extends StatelessWidget {
   }
 }
 
-class _InstructionPill extends StatelessWidget {
-  const _InstructionPill({required this.message});
+@visibleForTesting
+class ScannerStatusPill extends StatelessWidget {
+  const ScannerStatusPill({super.key, required this.message});
 
   final String message;
 
@@ -1859,81 +1911,27 @@ class _InstructionPill extends StatelessWidget {
         ),
       ),
       child: AnimatedSwitcher(
-        duration: const Duration(milliseconds: 200),
+        duration: const Duration(milliseconds: 140),
+        switchInCurve: Curves.easeOut,
+        // Render strictly the current child — never stack outgoing and incoming
+        // labels simultaneously, eliminating ghosted/overlapping status text.
+        layoutBuilder: (currentChild, previousChildren) =>
+            currentChild ?? const SizedBox.shrink(),
+        transitionBuilder: (child, animation) => FadeTransition(
+          opacity: animation,
+          child: child,
+        ),
         child: Text(
           message,
           key: ValueKey(message),
+          maxLines: 2,
+          overflow: TextOverflow.ellipsis,
           textAlign: TextAlign.center,
           style: const TextStyle(
             color: Colors.white,
             fontSize: 13,
             fontWeight: FontWeight.w500,
             letterSpacing: 0.2,
-          ),
-        ),
-      ),
-    );
-  }
-}
-
-class _AutoManualToggle extends StatelessWidget {
-  const _AutoManualToggle({
-    required this.isAuto,
-    required this.onChanged,
-  });
-
-  final bool isAuto;
-  final ValueChanged<bool> onChanged;
-
-  @override
-  Widget build(BuildContext context) {
-    return Container(
-      height: 38,
-      padding: const EdgeInsets.all(3),
-      decoration: BoxDecoration(
-        color: const Color(0xFF242B35),
-        borderRadius: BorderRadius.circular(20),
-      ),
-      child: Row(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          _buildSegment(
-            label: 'Manual',
-            active: !isAuto,
-            onTap: () => onChanged(false),
-          ),
-          _buildSegment(
-            label: 'Auto capture',
-            active: isAuto,
-            onTap: () => onChanged(true),
-          ),
-        ],
-      ),
-    );
-  }
-
-  Widget _buildSegment({
-    required String label,
-    required bool active,
-    required VoidCallback onTap,
-  }) {
-    return GestureDetector(
-      onTap: onTap,
-      behavior: HitTestBehavior.opaque,
-      child: AnimatedContainer(
-        duration: const Duration(milliseconds: 200),
-        curve: Curves.easeOutCubic,
-        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 6),
-        decoration: BoxDecoration(
-          color: active ? ScanColors.accent : Colors.transparent,
-          borderRadius: BorderRadius.circular(17),
-        ),
-        child: Text(
-          label,
-          style: TextStyle(
-            color: Colors.white,
-            fontSize: 12,
-            fontWeight: active ? FontWeight.w700 : FontWeight.w500,
           ),
         ),
       ),

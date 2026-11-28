@@ -39,6 +39,8 @@ class OcrProcessingScreen extends StatefulWidget {
     this.assumeClean = false,
     required this.onResult,
     required this.onFailed,
+    this.slowAfter = const Duration(seconds: 5),
+    this.extractTimeout = const Duration(seconds: 45),
   });
 
   /// The captured/imported image to run OCR against (null in manual contexts).
@@ -54,17 +56,20 @@ class OcrProcessingScreen extends StatefulWidget {
   /// Invoked when the user gives up on extraction and chooses manual entry.
   final VoidCallback onFailed;
 
+  /// Elapsed time before showing reassuring "still working / taking longer"
+  /// status feedback during long-running stages (e.g. multi-pass refining).
+  final Duration slowAfter;
+
+  /// Hard timeout guard so a stalled native recognizer or isolate never leaves
+  /// the processing screen stuck indefinitely.
+  final Duration extractTimeout;
+
   @override
   State<OcrProcessingScreen> createState() => _OcrProcessingScreenState();
 }
 
 class _OcrProcessingScreenState extends State<OcrProcessingScreen>
     with SingleTickerProviderStateMixin {
-  /// How long before we tell the user it is taking unusually long. Chosen from
-  /// the measured worst case: a clean capture finishes in ~2 s and even a
-  /// difficult one lands well inside this, so crossing it is genuinely unusual.
-  static const Duration _slowAfter = Duration(seconds: 12);
-
   /// Eases the ring between stage targets, so progress glides instead of
   /// jumping - the animation smooths *real* progress rather than inventing it.
   late final AnimationController _ease = AnimationController(
@@ -112,30 +117,48 @@ class _OcrProcessingScreenState extends State<OcrProcessingScreen>
     });
 
     _slowTimer?.cancel();
-    // A soft timeout: it never cancels the work, because the extraction is
-    // nearly always still progressing and killing it would throw away several
-    // seconds of completed image processing. It only changes what we say.
-    _slowTimer = Timer(_slowAfter, () {
+    // A soft timer that reassures the user during genuinely slow passes
+    // (such as multi-pass image refinement) without faking progress.
+    _slowTimer = Timer(widget.slowAfter, () {
       if (mounted) setState(() => _slow = true);
     });
 
     final attempt = _attempt;
+    final sw = Stopwatch()..start();
     try {
-      final result = await ScanRepository.instance.extract(
-        imagePath: widget.imagePath,
-        assumeClean: widget.assumeClean,
-        onStage: _onStage,
-      );
+      final result = await ScanRepository.instance
+          .extract(
+            imagePath: widget.imagePath,
+            assumeClean: widget.assumeClean,
+            onStage: (s) => _onStage(s, attempt),
+          )
+          .timeout(widget.extractTimeout);
+      sw.stop();
       // A late result from a superseded attempt must not resolve the screen.
       if (!mounted || attempt != _attempt) return;
       _slowTimer?.cancel();
+      developer.log(
+        '[perf.ocr] stage=extract status=ok lastStage=${_stage?.name ?? "none"} ms=${sw.elapsedMilliseconds}',
+        name: 'perf.ocr',
+      );
       widget.onResult(result);
+    } on TimeoutException {
+      sw.stop();
+      developer.log(
+        '[perf.ocr] stage=extract status=timeout lastStage=${_stage?.name ?? "none"} ms=${sw.elapsedMilliseconds}',
+        name: 'perf.ocr',
+      );
+      if (!mounted || attempt != _attempt) return;
+      _slowTimer?.cancel();
+      setState(() => _failed = true);
     } on OcrException catch (e) {
+      sw.stop();
       developer.log('extraction failed (OcrException): $e', name: 'ocr');
       if (!mounted || attempt != _attempt) return;
       _slowTimer?.cancel();
       setState(() => _failed = true);
     } catch (e, st) {
+      sw.stop();
       // Any *unexpected* throwable (platform/native/isolate error) must never
       // hang or crash the flow - log it fully and offer retry / manual entry.
       developer.log('extraction failed (unexpected): $e',
@@ -146,11 +169,11 @@ class _OcrProcessingScreenState extends State<OcrProcessingScreen>
     }
   }
 
-  void _onStage(OcrStage stage) {
-    if (!mounted) return;
+  void _onStage(OcrStage stage, int attempt) {
+    if (!mounted || attempt != _attempt || _failed) return;
     setState(() {
-      // Everything up to and including the previous stage is complete. Marking
-      // by ordinal (rather than only the stages we were told about) keeps the
+      // Everything strictly before the current stage is complete. Marking by
+      // ordinal (rather than only the stages we were told about) keeps the
       // checklist honest when the pipeline SKIPS work - a clean capture never
       // enters `refining`, and that step should read as done, not pending.
       for (final s in OcrStage.values) {
@@ -158,7 +181,9 @@ class _OcrProcessingScreenState extends State<OcrProcessingScreen>
       }
       _stage = stage;
       _easeFrom = _shownProgress;
-      _targetProgress = stage.completedProgress;
+      // Reflect only completed work when a stage *begins* (avoids jumping to
+      // 88% before the heavy `refining` stage has finished).
+      _targetProgress = stage.startedProgress;
     });
     _ease
       ..reset()

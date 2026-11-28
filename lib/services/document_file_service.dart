@@ -1,6 +1,8 @@
+import 'dart:developer' as developer;
 import 'dart:io';
 import 'dart:isolate';
 import 'dart:math' as math;
+import 'dart:typed_data';
 
 import 'package:image/image.dart' as img;
 import 'package:path_provider/path_provider.dart';
@@ -51,25 +53,210 @@ class DocumentFileService {
     return file;
   }
 
+  /// Max file size (1.8 MB) for an already-upright, dimension-capped JPEG to
+  /// bypass redundant pure-Dart decode/re-encode.
+  static const int _kSkipReencodeMaxBytes = 1800 * 1024;
+
+  /// Max longest-side dimension for an already-upright JPEG to bypass
+  /// redundant re-encoding (covers Gallery 2000px & Scanner 2400px outputs).
+  static const int _kSkipReencodeMaxDim = 2400;
+
   /// Optimizes a local image (caps dimension to 2048px and compresses to quality 85)
   /// in a background isolate to make network upload fast.
+  ///
+  /// Skips redundant pure-Dart re-encoding when the file is already a small
+  /// (< 500 KB) image OR an already-upright JPEG within [_kSkipReencodeMaxDim]
+  /// and [_kSkipReencodeMaxBytes] (checked from the JPEG header only, preserving
+  /// EXIF orientation, image quality, and OCR legibility).
   Future<String> optimizeForUpload(String localPath) async {
+    final sw = Stopwatch()..start();
     final ext = extensionOf(localPath);
     if (!const ['jpg', 'jpeg', 'png', 'webp', 'bmp'].contains(ext)) {
+      sw.stop();
+      developer.log(
+        '[perf.upload] stage=image_optimization skipped=true reason=non_image ext=$ext ms=${sw.elapsedMilliseconds}',
+        name: 'perf.upload',
+      );
       return localPath;
     }
     final file = File(localPath);
     if (!await file.exists()) return localPath;
     final length = await file.length();
-    // If already small (< 500 KB), no need to compress further
-    if (length < 500 * 1024) return localPath;
+    // If already small (< 500 KB), no need to compress further.
+    if (length < 500 * 1024) {
+      sw.stop();
+      developer.log(
+        '[perf.upload] stage=image_optimization skipped=true reason=small ext=$ext bytes=$length ms=${sw.elapsedMilliseconds}',
+        name: 'perf.upload',
+      );
+      return localPath;
+    }
+
+    // Fast header-only inspection for JPEGs already capped & EXIF-upright
+    // (e.g. from GalleryImportService, ScanCaptureProcessor, or DocumentCropService).
+    if ((ext == 'jpg' || ext == 'jpeg') && length <= _kSkipReencodeMaxBytes) {
+      final header = await inspectJpegHeader(file);
+      if (header != null &&
+          header.orientation == 1 &&
+          math.max(header.width, header.height) <= _kSkipReencodeMaxDim) {
+        sw.stop();
+        developer.log(
+          '[perf.upload] stage=image_optimization skipped=true reason=already_optimized ext=$ext bytes=$length ms=${sw.elapsedMilliseconds}',
+          name: 'perf.upload',
+        );
+        return localPath;
+      }
+    }
 
     try {
       final outPath = await Isolate.run(() => _compressImageSync(localPath));
-      return outPath ?? localPath;
+      final finalPath = outPath ?? localPath;
+      final outLength = finalPath == localPath
+          ? length
+          : (await File(finalPath).exists() ? await File(finalPath).length() : length);
+      sw.stop();
+      developer.log(
+        '[perf.upload] stage=image_optimization skipped=false ext=$ext inBytes=$length outBytes=$outLength ms=${sw.elapsedMilliseconds}',
+        name: 'perf.upload',
+      );
+      return finalPath;
     } catch (_) {
+      sw.stop();
+      developer.log(
+        '[perf.upload] stage=image_optimization skipped=true reason=error ext=$ext bytes=$length ms=${sw.elapsedMilliseconds}',
+        name: 'perf.upload',
+      );
       return localPath;
     }
+  }
+
+  /// Reads at most the first 64 KB of a JPEG file to extract pixel dimensions
+  /// and EXIF orientation (1 = upright/absent) without decoding pixel data.
+  static Future<({int width, int height, int orientation})?> inspectJpegHeader(
+    File file,
+  ) async {
+    try {
+      final chunks = <int>[];
+      await for (final chunk in file.openRead(0, 65536)) {
+        chunks.addAll(chunk);
+        if (chunks.length >= 65536) break;
+      }
+      if (chunks.length < 4 || chunks[0] != 0xFF || chunks[1] != 0xD8) {
+        return null;
+      }
+      final bytes = Uint8List.fromList(chunks);
+      var orientation = 1;
+      var i = 2;
+      while (i + 4 <= bytes.length) {
+        if (bytes[i] != 0xFF) break;
+        while (i < bytes.length && bytes[i] == 0xFF) {
+          i++;
+        }
+        if (i >= bytes.length) break;
+        final marker = bytes[i++];
+        if (marker == 0xD9 || marker == 0xDA) break; // EOI / SOS
+        if (i + 2 > bytes.length) break;
+        final segLen = (bytes[i] << 8) | bytes[i + 1];
+        if (segLen < 2 || i + segLen > bytes.length) break;
+
+        // APP1 (EXIF) — read orientation tag (0x0112) if present.
+        if (marker == 0xE1 && segLen >= 8) {
+          final parsed = _parseExifOrientation(bytes, i + 2, i + segLen);
+          if (parsed == 0) {
+            // Malformed or uncertain EXIF block — abort header skip so
+            // optimizeForUpload safely falls back to full bakeOrientation.
+            return null;
+          }
+          if (parsed != null) orientation = parsed;
+        }
+
+        // SOF0..SOF3, SOF5..SOF7, SOF9..SOF11, SOF13..SOF15 carry image size.
+        final isSof = (marker >= 0xC0 && marker <= 0xCF) &&
+            marker != 0xC4 &&
+            marker != 0xC8 &&
+            marker != 0xCC;
+        if (isSof && segLen >= 7) {
+          final height = (bytes[i + 3] << 8) | bytes[i + 4];
+          final width = (bytes[i + 5] << 8) | bytes[i + 6];
+          if (width > 0 && height > 0) {
+            return (width: width, height: height, orientation: orientation);
+          }
+          return null;
+        }
+        i += segLen;
+      }
+      return null;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  /// Parses EXIF orientation from an APP1 payload `[start, end)`.
+  ///
+  /// Return values:
+  /// - `null`: APP1 is not an `"Exif\0\0"` segment (e.g., XMP) — safe to ignore.
+  /// - `0`: `"Exif\0\0"` header is present but truncated/malformed/out-of-range —
+  ///   caller MUST NOT assume upright and must fall back to full decoding.
+  /// - `1..8`: verified TIFF/EXIF orientation value (`1` = upright or absent).
+  static int? _parseExifOrientation(Uint8List bytes, int start, int end) {
+    // Non-Exif APP1 (e.g. XMP) → ignore.
+    if (start + 6 > end) return null;
+    if (bytes[start] != 0x45 ||
+        bytes[start + 1] != 0x78 ||
+        bytes[start + 2] != 0x69 ||
+        bytes[start + 3] != 0x66 ||
+        bytes[start + 4] != 0x00 ||
+        bytes[start + 5] != 0x00) {
+      return null;
+    }
+
+    // Confirmed Exif APP1: any structural error from here on returns 0 (uncertain).
+    if (start + 14 > end) return 0;
+    final tiff = start + 6;
+    final littleEndian = bytes[tiff] == 0x49 && bytes[tiff + 1] == 0x49;
+    final bigEndian = bytes[tiff] == 0x4D && bytes[tiff + 1] == 0x4D;
+    if (!littleEndian && !bigEndian) return 0;
+
+    int readU16(int off) => littleEndian
+        ? (bytes[off] | (bytes[off + 1] << 8))
+        : ((bytes[off] << 8) | bytes[off + 1]);
+    int readU32(int off) => littleEndian
+        ? (bytes[off] |
+            (bytes[off + 1] << 8) |
+            (bytes[off + 2] << 16) |
+            (bytes[off + 3] << 24))
+        : ((bytes[off] << 24) |
+            (bytes[off + 1] << 16) |
+            (bytes[off + 2] << 8) |
+            bytes[off + 3]);
+
+    // TIFF magic number must equal 42 (0x002A).
+    if (readU16(tiff + 2) != 42) return 0;
+
+    final ifdOffset = readU32(tiff + 4);
+    if (ifdOffset < 8) return 0;
+    final ifd = tiff + ifdOffset;
+    if (ifd + 2 > end) return 0;
+
+    final count = readU16(ifd);
+    for (var n = 0; n < count; n++) {
+      final entry = ifd + 2 + n * 12;
+      if (entry + 12 > end) {
+        // Truncated IFD0 before completing scan — orientation uncertain.
+        return 0;
+      }
+      final tag = readU16(entry);
+      if (tag == 0x0112) {
+        final type = readU16(entry + 2);
+        final valueCount = readU32(entry + 4);
+        // EXIF Orientation must be TIFF SHORT (type 3), count 1, value 1..8.
+        if (type != 3 || valueCount != 1) return 0;
+        final val = readU16(entry + 8);
+        return (val >= 1 && val <= 8) ? val : 0;
+      }
+    }
+    // Valid EXIF IFD0 with no orientation tag → standard upright (1).
+    return 1;
   }
 
   static String? _compressImageSync(String srcPath) {

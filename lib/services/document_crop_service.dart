@@ -20,8 +20,10 @@ import 'package:image/image.dart' as img;
 class DocumentCropService {
   DocumentCropService._();
 
-  /// Longest-side cap for the cropped output, preserving high-DPI text clarity.
-  static const int _kMaxDim = 3200;
+  /// Longest-side cap for the cropped output, aligned with
+  /// [ScanCaptureProcessor.kMaxCaptureDimension] (`2000 px`) to bound peak
+  /// isolate memory and keep PDF/upload fast-skips active.
+  static const int _kMaxDim = 2000;
 
   /// [corners] are normalized (0..1) in image space, ordered TL, TR, BR, BL.
   /// Returns the new file path, or null on failure.
@@ -55,9 +57,9 @@ class DocumentCropService {
       if (longest > _kMaxDim) {
         src = src.width >= src.height
             ? img.copyResize(src,
-                width: _kMaxDim, interpolation: img.Interpolation.cubic)
+                width: _kMaxDim, interpolation: img.Interpolation.average)
             : img.copyResize(src,
-                height: _kMaxDim, interpolation: img.Interpolation.cubic);
+                height: _kMaxDim, interpolation: img.Interpolation.average);
       }
 
       final w = src.width;
@@ -91,7 +93,7 @@ class DocumentCropService {
         topRight: toPixel(tr),
         bottomLeft: toPixel(bl),
         bottomRight: toPixel(br),
-        interpolation: img.Interpolation.cubic,
+        interpolation: img.Interpolation.linear,
         toImage: dst,
       );
 
@@ -102,7 +104,7 @@ class DocumentCropService {
       final color = rectified.numChannels < 3
           ? rectified.convert(numChannels: 3)
           : rectified;
-      await File(outPath).writeAsBytes(img.encodeJpg(color, quality: 95));
+      await File(outPath).writeAsBytes(img.encodeJpg(color, quality: 92));
       return outPath;
     } catch (_) {
       return null;

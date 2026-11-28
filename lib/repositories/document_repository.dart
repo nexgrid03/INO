@@ -216,10 +216,17 @@ class DocumentRepository {
 
     final ext = uploadPath.contains('.') ? uploadPath.split('.').last : 'jpg';
     final objectPath = '$userId/${DateTime.now().millisecondsSinceEpoch}.$ext';
+    final uploadBytes = await file.exists() ? await file.length() : 0;
+    final uploadSw = Stopwatch()..start();
     final stored = await _client.storage
         .from(_bucket)
         .upload(objectPath, file)
         .timeout(NetGuard.storage);
+    uploadSw.stop();
+    developer.log(
+      '[perf.upload] stage=storage_upload ext=$ext bytes=$uploadBytes ms=${uploadSw.elapsedMilliseconds}',
+      name: 'perf.upload',
+    );
     // `upload` returns the full "<bucket>/<path>" key on success; the value we
     // persist and read back is the object path (without the bucket prefix).
     developer.log(
@@ -513,6 +520,7 @@ class DocumentRepository {
       insertData['wallet'] = wallet;
     }
 
+    final dbSw = Stopwatch()..start();
     final row = await _executeWithSchemaResilience<Map<String, dynamic>>(
       table: targetTable,
       initialPayload: insertData,
@@ -523,6 +531,11 @@ class DocumentRepository {
           .select() // ask Supabase to return the inserted row
           .single() // expect exactly one row back
           .timeout(NetGuard.mutation),
+    );
+    dbSw.stop();
+    developer.log(
+      '[perf.upload] stage=db_insert ms=${dbSw.elapsedMilliseconds}',
+      name: 'perf.upload',
     );
 
     _bump();

@@ -1,13 +1,15 @@
-import 'dart:ui' show Offset;
+import 'dart:ui' show Offset, Size;
 
 import 'package:camera/camera.dart';
 import 'package:flutter/foundation.dart'
     show defaultTargetPlatform, kIsWeb, TargetPlatform, visibleForTesting;
 import 'package:flutter/services.dart'
-    show MethodChannel, MissingPluginException;
+    show DeviceOrientation, MethodChannel, MissingPluginException;
+
+import '../models/document_frame_reading.dart';
 
 /// One frame detection reading from the native iOS Vision engine
-/// (`VNDetectDocumentSegmentationRequest` with strict rectangle fallback).
+/// (`VNDetectDocumentSegmentationRequest`).
 class IosVisionFrameResult {
   const IosVisionFrameResult({
     required this.corners,
@@ -55,8 +57,7 @@ class IosProcessedCapture {
 ///
 /// Uses Apple's iOS 15+ ML document segmentation (`VNDetectDocumentSegmentationRequest`)
 /// for live frame detection (plus Laplacian blur + exposure metrics) and full-res
-/// still perspective correction (`CIPerspectiveCorrection`), avoiding the inaccurate
-/// generic rectangle detector and coordinate-space mismatches of the old iOS path.
+/// still perspective correction (`CIPerspectiveCorrection`).
 class IosVisionScannerService {
   IosVisionScannerService._({MethodChannel? channel})
       : _channel = channel ?? const MethodChannel(_channelName);
@@ -77,43 +78,93 @@ class IosVisionScannerService {
 
   bool get isAvailable => isIosPlatform && !_channelUnavailable;
 
-  /// Computes the rotation (in degrees CW: 0, 90, 180, 270) required to bring
-  /// an iOS [CameraImage] buffer into upright portrait preview space.
+  static int _displayRotationDegrees(DeviceOrientation orientation) {
+    switch (orientation) {
+      case DeviceOrientation.portraitUp:
+        return 0;
+      case DeviceOrientation.landscapeLeft:
+        return 90;
+      case DeviceOrientation.portraitDown:
+        return 180;
+      case DeviceOrientation.landscapeRight:
+        return 270;
+    }
+  }
+
+  /// Computes the clockwise rotation (0, 90, 180, 270) required to bring an iOS
+  /// [CameraImage] buffer into the active upright display orientation.
   ///
   /// On iOS `camera_avfoundation`, `AVCaptureConnection.videoOrientation`
-  /// usually delivers BGRA frames ALREADY upright (width < height in portrait).
-  /// Never blindly rotate by 90°: only apply [sensorOrientation] when the raw
-  /// buffer is still landscape (`width > height`) while sensor orientation is
-  /// 90 or 270.
-  @visibleForTesting
+  /// usually delivers BGRA buffers already matching the UI orientation (portrait
+  /// `height > width` in portrait; landscape `width > height` in landscape).
+  /// Never double-rotate an already-aligned buffer; only apply relative sensor
+  /// rotation when the raw buffer orientation disagrees with [deviceOrientation].
   static int computeFrameRotation({
     required int width,
     required int height,
     required int sensorOrientation,
+    DeviceOrientation deviceOrientation = DeviceOrientation.portraitUp,
+    bool isFrontCamera = false,
   }) {
+    final bool isPortraitDisplay =
+        deviceOrientation == DeviceOrientation.portraitUp ||
+        deviceOrientation == DeviceOrientation.portraitDown;
+    final bool isPortraitBuffer = height > width;
+    final bool isLandscapeBuffer = width > height;
+
+    // Buffer already matches display orientation -> no extra rotation.
+    if (isPortraitDisplay && isPortraitBuffer) return 0;
+    if (!isPortraitDisplay && isLandscapeBuffer) return 0;
+
     final normalizedSensor = ((sensorOrientation % 360) + 360) % 360;
-    if (width > height && (normalizedSensor == 90 || normalizedSensor == 270)) {
-      return normalizedSensor;
+    final displayDeg = _displayRotationDegrees(deviceOrientation);
+    final relative = isFrontCamera
+        ? (normalizedSensor + displayDeg) % 360
+        : ((normalizedSensor - displayDeg) % 360 + 360) % 360;
+    if (relative == 90 || relative == 270) {
+      return relative;
     }
     return 0;
   }
 
-  /// Runs native `VNDetectDocumentSegmentationRequest` on a live BGRA camera frame.
-  ///
-  /// Returns `null` if no document was found, if a previous frame is still in
-  /// flight (backpressure drop), or if the native channel is unavailable.
-  Future<IosVisionFrameResult?> detectFrame(
+  /// Runs native `VNDetectDocumentSegmentationRequest` on a live BGRA camera
+  /// frame and returns a cross-platform [DocumentFrameReading] preserving
+  /// explicit `skippedBusy`, `empty`, `detected`, and `unavailable` states.
+  Future<DocumentFrameReading> detectFrameReading(
     CameraImage image, {
     required int sensorOrientation,
+    DeviceOrientation deviceOrientation = DeviceOrientation.portraitUp,
+    bool isFrontCamera = false,
   }) async {
-    if (_channelUnavailable || _inFlight || image.planes.isEmpty) return null;
-    if (image.format.group != ImageFormatGroup.bgra8888) return null;
+    if (_channelUnavailable) {
+      return const DocumentFrameReading.unavailable(
+        source: DocumentDetectionSource.iosVisionSegmentation,
+      );
+    }
+    if (_inFlight) {
+      return const DocumentFrameReading.skippedBusy(
+        source: DocumentDetectionSource.iosVisionSegmentation,
+      );
+    }
+    if (image.planes.isEmpty ||
+        image.format.group != ImageFormatGroup.bgra8888) {
+      return const DocumentFrameReading.empty(
+        source: DocumentDetectionSource.iosVisionSegmentation,
+      );
+    }
 
     final plane = image.planes.first;
     final rotation = computeFrameRotation(
       width: image.width,
       height: image.height,
       sensorOrientation: sensorOrientation,
+      deviceOrientation: deviceOrientation,
+      isFrontCamera: isFrontCamera,
+    );
+    final swapped = rotation == 90 || rotation == 270;
+    final fallbackFrameSize = Size(
+      (swapped ? image.height : image.width).toDouble(),
+      (swapped ? image.width : image.height).toDouble(),
     );
 
     _inFlight = true;
@@ -128,23 +179,54 @@ class IosVisionScannerService {
           'rotation': rotation,
         },
       );
-      return parseFrameResult(raw);
+      return parseFrameReading(
+        raw,
+        fallbackFrameSize: fallbackFrameSize,
+        appliedRotationDegrees: rotation,
+      );
     } on MissingPluginException {
       _channelUnavailable = true;
-      return null;
+      return const DocumentFrameReading.unavailable(
+        source: DocumentDetectionSource.iosVisionSegmentation,
+      );
     } catch (_) {
-      return null;
+      return DocumentFrameReading.empty(
+        source: DocumentDetectionSource.iosVisionSegmentation,
+        frameSize: fallbackFrameSize,
+        appliedRotationDegrees: rotation,
+      );
     } finally {
       _inFlight = false;
     }
   }
 
+  /// Legacy convenience wrapper returning [IosVisionFrameResult] or `null`.
+  Future<IosVisionFrameResult?> detectFrame(
+    CameraImage image, {
+    required int sensorOrientation,
+    DeviceOrientation deviceOrientation = DeviceOrientation.portraitUp,
+    bool isFrontCamera = false,
+  }) async {
+    final reading = await detectFrameReading(
+      image,
+      sensorOrientation: sensorOrientation,
+      deviceOrientation: deviceOrientation,
+      isFrontCamera: isFrontCamera,
+    );
+    if (!reading.hasValidCornerCount) return null;
+    return IosVisionFrameResult(
+      corners: reading.corners!,
+      confidence: reading.confidence ?? 0.0,
+      sharpness: reading.sharpness ?? 100.0,
+      brightness: reading.brightness ?? 128.0,
+      source: reading.source == DocumentDetectionSource.iosVisionRectangle
+          ? 'rectangle'
+          : 'segmentation',
+    );
+  }
+
   /// Runs native `VNDetectDocumentSegmentationRequest` + GPU `CIPerspectiveCorrection`
   /// directly on the captured full-resolution still JPEG at [capturePath].
-  ///
-  /// Running Vision directly on the EXIF-oriented still photo eliminates any
-  /// preview-vs-still aspect-ratio drift (e.g. 16:9 preview vs 4:3 still) and
-  /// produces crisp, upright, undistorted full-color crops.
   Future<IosProcessedCapture?> processCapture({
     required String capturePath,
     List<Offset>? fallbackCorners,
@@ -180,6 +262,77 @@ class IosVisionScannerService {
     } catch (_) {
       return null;
     }
+  }
+
+  /// Parses the native `detectFrame` channel map into [DocumentFrameReading].
+  @visibleForTesting
+  static DocumentFrameReading parseFrameReading(
+    Map<String, dynamic>? raw, {
+    Size? fallbackFrameSize,
+    int appliedRotationDegrees = 0,
+  }) {
+    if (raw == null) {
+      return DocumentFrameReading.empty(
+        source: DocumentDetectionSource.iosVisionSegmentation,
+        frameSize: fallbackFrameSize,
+        appliedRotationDegrees: appliedRotationDegrees,
+      );
+    }
+
+    double? numVal(String k) {
+      final v = raw[k];
+      return v is num ? v.toDouble() : null;
+    }
+
+    final statusStr = raw['status'] as String?;
+    final rawSource = (raw['source'] as String?) ?? 'segmentation';
+    final source = rawSource == 'rectangle'
+        ? DocumentDetectionSource.iosVisionRectangle
+        : DocumentDetectionSource.iosVisionSegmentation;
+
+    if (statusStr == 'skipped') {
+      return DocumentFrameReading.skippedBusy(source: source);
+    }
+
+    final fw = numVal('frameWidth');
+    final fh = numVal('frameHeight');
+    final frameSize = (fw != null && fh != null && fw > 0 && fh > 0)
+        ? Size(fw, fh)
+        : fallbackFrameSize;
+    final rot = (raw['rotation'] as num?)?.toInt() ?? appliedRotationDegrees;
+    final sharpness = numVal('sharpness');
+    final brightness = numVal('brightness');
+
+    if (statusStr == 'empty') {
+      return DocumentFrameReading.empty(
+        source: source,
+        frameSize: frameSize,
+        appliedRotationDegrees: rot,
+        sharpness: sharpness,
+        brightness: brightness,
+      );
+    }
+
+    final parsed = parseFrameResult(raw);
+    if (parsed == null) {
+      return DocumentFrameReading.empty(
+        source: source,
+        frameSize: frameSize,
+        appliedRotationDegrees: rot,
+        sharpness: sharpness,
+        brightness: brightness,
+      );
+    }
+
+    return DocumentFrameReading.detected(
+      corners: parsed.corners,
+      source: source,
+      frameSize: frameSize,
+      appliedRotationDegrees: rot,
+      sharpness: sharpness,
+      brightness: brightness,
+      confidence: numVal('confidence'),
+    );
   }
 
   @visibleForTesting

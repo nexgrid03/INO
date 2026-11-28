@@ -1,50 +1,67 @@
 import 'dart:async';
 import 'dart:typed_data';
-import 'dart:ui' show Offset;
+import 'dart:ui' show Offset, Size;
 
 import 'package:camera/camera.dart';
 import 'package:document_scan/document_scan.dart';
 import 'package:flutter/foundation.dart'
     show defaultTargetPlatform, kIsWeb, TargetPlatform;
+import 'package:flutter/services.dart' show DeviceOrientation;
 
-/// Live document borders from native engines:
-/// - iOS: Apple Vision rectangle detection
+import '../models/document_frame_reading.dart';
+import 'document_detection_tracker.dart';
+import 'ios_vision_scanner_service.dart';
+
+/// Live document borders from native engines (`document_scan` plugin):
 /// - Android: OpenCV contour pipeline
+/// - iOS: Apple Vision rectangle detection (only if custom Vision channel unavailable)
 ///
-/// Feeds frames from the existing `camera` stream into [DocumentDetector] and
-/// emits stabilized four-corner quads for the in-app scanner overlay.
+/// Feeds frames from the `camera` stream into [DocumentDetector] and emits
+/// cross-platform [DocumentFrameReading]s (plus legacy [NativeEdgeEvent]s) with
+/// explicit `detected`, `empty`, `skippedBusy`, and `unavailable` outcomes.
+///
+/// Does NOT invent confidence values for Android OpenCV (which provides no
+/// native probability). Temporal smoothing, confirmation, jump/source
+/// revalidation, and stale-corner clearing live in [DocumentDetectionTracker].
 class NativeDocumentEdgeService {
-  NativeDocumentEdgeService();
+  NativeDocumentEdgeService({DocumentDetector? detector})
+      : _detector = detector ?? DocumentDetector();
 
-  final DocumentDetector _detector = DocumentDetector();
+  final DocumentDetector _detector;
   final StreamController<ScanInput> _frames =
       StreamController<ScanInput>.broadcast();
 
   StreamSubscription<DetectionEvent>? _subscription;
 
-  /// Stickier EMA on iOS so the blue border stays glued to the page without jitter.
-  late final CornerStabilizer _stabilizer = CornerStabilizer(
-    smoothing: _isIOS ? 0.35 : 0.18,
-    resetDistance: _isIOS ? 0.20 : 0.28,
-  );
-
   final StreamController<NativeEdgeEvent> _events =
       StreamController<NativeEdgeEvent>.broadcast();
+  final StreamController<DocumentFrameReading> _readings =
+      StreamController<DocumentFrameReading>.broadcast();
 
   bool _running = false;
   bool _nativeFailed = false;
   int _errorStreak = 0;
+  Size? _lastUprightFrameSize;
+  int _lastAppliedRotation = 0;
 
   static bool get _isIOS =>
       !kIsWeb && defaultTargetPlatform == TargetPlatform.iOS;
 
-  /// Corners are always in upright preview space when rotation is applied.
+  DocumentDetectionSource get _nativeSource => _isIOS
+      ? DocumentDetectionSource.iosVisionRectangle
+      : DocumentDetectionSource.androidNativeOpenCv;
+
+  /// Corners emitted by this service are always in upright display space (0..1).
   bool get cornersAreUpright => true;
 
-  /// True after repeated native failures — caller should use the local fallback.
+  /// True after repeated native channel failures — caller should use local fallback.
   bool get shouldFallback => _nativeFailed || kIsWeb;
 
+  /// Legacy stream kept for compatibility.
   Stream<NativeEdgeEvent> get events => _events.stream;
+
+  /// Shared cross-platform frame-reading stream preserving busy/skip semantics.
+  Stream<DocumentFrameReading> get readings => _readings.stream;
 
   Future<void> start({
     DetectionSensitivity? sensitivity,
@@ -53,8 +70,6 @@ class NativeDocumentEdgeService {
     _running = true;
     _errorStreak = 0;
 
-    // Live overlay: strict on iOS to enforce full document/page detection and reject
-    // internal handwriting paragraphs; balanced on Android.
     final sense = sensitivity ??
         (_isIOS
             ? DetectionSensitivity.strict
@@ -63,18 +78,19 @@ class NativeDocumentEdgeService {
     _subscription = _detector
         .detectStream(
           _frames.stream,
-          stabilize: _stabilizer,
-          // Fast overlay on iOS (50ms ~ 20 FPS) so detection is immediate; 100ms on Android.
-          minInterval: Duration(milliseconds: _isIOS ? 50 : 100),
+          stabilize: null,
+          minInterval: Duration(milliseconds: _isIOS ? 50 : 85),
           sensitivity: sense,
-          // On iOS, reject thin strips / text lines (<0.30); allow standard page aspect ratios.
           minimumAspectRatio: _isIOS ? 0.30 : 0.12,
         )
         .listen(
           _onEvent,
           onError: (_) {
             _errorStreak++;
-            if (_errorStreak >= 3) _nativeFailed = true;
+            if (_errorStreak >= 3) {
+              _nativeFailed = true;
+              _emitUnavailable();
+            }
           },
         );
   }
@@ -85,13 +101,35 @@ class NativeDocumentEdgeService {
     _subscription = null;
   }
 
-  void resetStabilizer() => _stabilizer.add(null);
+  /// Kept for lifecycle symmetry; smoothing now lives in [DocumentDetectionTracker].
+  void resetStabilizer() {}
 
   /// Push one camera frame into the native detector (non-blocking).
-  void pushFrame(CameraImage image, {required int sensorOrientation}) {
+  void pushFrame(
+    CameraImage image, {
+    required int sensorOrientation,
+    DeviceOrientation deviceOrientation = DeviceOrientation.portraitUp,
+    bool isFrontCamera = false,
+  }) {
     if (!_running || shouldFallback || _frames.isClosed) return;
     try {
-      final input = _toScanInput(image, sensorOrientation: sensorOrientation);
+      final rotation = frameRotation(
+        image,
+        sensorOrientation,
+        deviceOrientation: deviceOrientation,
+        isFrontCamera: isFrontCamera,
+      );
+      final swapped = rotation == 90 || rotation == 270;
+      _lastAppliedRotation = rotation;
+      _lastUprightFrameSize = Size(
+        (swapped ? image.height : image.width).toDouble(),
+        (swapped ? image.width : image.height).toDouble(),
+      );
+
+      final input = _toScanInput(
+        image,
+        rotation: rotation,
+      );
       if (input == null) return;
       if (!_frames.isClosed) {
         _frames.add(input);
@@ -103,113 +141,186 @@ class NativeDocumentEdgeService {
     switch (event) {
       case DetectionSuccess(:final corners):
         _errorStreak = 0;
-        // Drop non-convex / tiny quads.
-        // On iOS, enforce minimum area of 0.22 to fix to the whole page only,
-        // preventing Vision from snapping to inner paragraphs/text blocks.
-        final minArea = _isIOS ? 0.22 : 0.08;
-        if (!corners.isConvex || corners.area < minArea) {
-          if (!_events.isClosed) {
-            try {
-              _events.add(const NativeEdgeEvent(
-                corners: null,
-                confidence: 0,
-                present: false,
-              ));
-            } catch (_) {}
-          }
-          return;
-        }
-
-        // On iOS, reject non-page aspect ratios (inner text lines, wide slivers)
-        if (_isIOS) {
-          final width = (corners.topRight.x - corners.topLeft.x).abs();
-          final height = (corners.bottomLeft.y - corners.topLeft.y).abs();
-          if (height > 0) {
-            final aspect = width / height;
-            if (aspect < 0.30 || aspect > 3.0) {
-              if (!_events.isClosed) {
-                try {
-                  _events.add(const NativeEdgeEvent(
-                    corners: null,
-                    confidence: 0,
-                    present: false,
-                  ));
-                } catch (_) {}
-              }
-              return;
-            }
-          }
-        }
-
         final pts = [
           Offset(corners.topLeft.x, corners.topLeft.y),
           Offset(corners.topRight.x, corners.topRight.y),
           Offset(corners.bottomRight.x, corners.bottomRight.y),
           Offset(corners.bottomLeft.x, corners.bottomLeft.y),
         ];
+
+        final minArea = _isIOS ? 0.22 : 0.065;
+        final valid = DocumentDetectionTracker.isValidDocumentQuad(
+          pts,
+          minArea: minArea,
+          maxArea: 0.96,
+          minAspectRatio: _isIOS ? 0.30 : 0.34,
+          maxAspectRatio: _isIOS ? 3.0 : 2.90,
+        );
+        if (!valid) {
+          _emitEmpty();
+          return;
+        }
+
+        // Android OpenCV provides no native probability (DocumentDetector._decode
+        // synthesizes a geometric heuristic). Do not pass an invented confidence.
+        final double? genuineConfidence = _isIOS ? corners.confidence : null;
+
+        if (!_readings.isClosed) {
+          try {
+            _readings.add(
+              DocumentFrameReading.detected(
+                corners: pts,
+                source: _nativeSource,
+                frameSize: _lastUprightFrameSize,
+                appliedRotationDegrees: _lastAppliedRotation,
+                confidence: genuineConfidence,
+              ),
+            );
+          } catch (_) {}
+        }
         if (!_events.isClosed) {
           try {
             _events.add(NativeEdgeEvent(
               corners: pts,
-              confidence: corners.confidence ?? 0.7,
+              confidence: genuineConfidence ?? 0.0,
               present: true,
             ));
           } catch (_) {}
         }
       case DetectionEmpty():
         _errorStreak = 0;
-        if (!_events.isClosed) {
+        _emitEmpty();
+      case DetectionSkipped():
+        // Explicit backpressure skip — MUST NOT be treated as an empty frame.
+        if (!_readings.isClosed) {
           try {
-            _events.add(const NativeEdgeEvent(
-              corners: null,
-              confidence: 0,
-              present: false,
-            ));
+            _readings.add(
+              DocumentFrameReading.skippedBusy(source: _nativeSource),
+            );
           } catch (_) {}
         }
-      case DetectionSkipped():
-        break;
       case DetectionError():
         _errorStreak++;
         if (_errorStreak >= 5) {
           _nativeFailed = true;
-          if (!_events.isClosed) {
-            _events.add(const NativeEdgeEvent(
-              corners: null,
-              confidence: 0,
-              present: false,
-              failed: true,
-            ));
-          }
+          _emitUnavailable();
         }
     }
   }
 
-  /// Rotation that brings the camera buffer into upright (preview) space.
-  ///
-  /// Android always needs [sensorOrientation]. iOS BGRA is sometimes already
-  /// preview-oriented; when the buffer is still landscape while the phone is
-  /// portrait, pass sensor orientation so Vision returns upright corners that
-  /// line up with [CameraPreview].
-  static int frameRotation(CameraImage image, int sensorOrientation) {
-    if (kIsWeb) return 0;
-    if (defaultTargetPlatform == TargetPlatform.iOS) {
-      final landscapeBuffer = image.width >= image.height;
-      final sensor = sensorOrientation % 360;
-      if (landscapeBuffer && (sensor == 90 || sensor == 270)) {
-        return sensor;
-      }
+  void _emitEmpty() {
+    if (!_readings.isClosed) {
+      try {
+        _readings.add(
+          DocumentFrameReading.empty(
+            source: _nativeSource,
+            frameSize: _lastUprightFrameSize,
+            appliedRotationDegrees: _lastAppliedRotation,
+          ),
+        );
+      } catch (_) {}
+    }
+    if (!_events.isClosed) {
+      try {
+        _events.add(const NativeEdgeEvent(
+          corners: null,
+          confidence: 0,
+          present: false,
+        ));
+      } catch (_) {}
+    }
+  }
+
+  void _emitUnavailable() {
+    if (!_readings.isClosed) {
+      try {
+        _readings.add(
+          DocumentFrameReading.unavailable(source: _nativeSource),
+        );
+      } catch (_) {}
+    }
+    if (!_events.isClosed) {
+      try {
+        _events.add(const NativeEdgeEvent(
+          corners: null,
+          confidence: 0,
+          present: false,
+          failed: true,
+        ));
+      } catch (_) {}
+    }
+  }
+
+  /// Display rotation in degrees (Android `Surface.ROTATION_*` convention)
+  /// corresponding to [deviceOrientation].
+  static int displayRotationDegrees(DeviceOrientation orientation) {
+    switch (orientation) {
+      case DeviceOrientation.portraitUp:
+        return 0;
+      case DeviceOrientation.landscapeLeft:
+        return 90;
+      case DeviceOrientation.portraitDown:
+        return 180;
+      case DeviceOrientation.landscapeRight:
+        return 270;
+    }
+  }
+
+  /// Clockwise rotation (0, 90, 180, 270) bringing an Android camera sensor
+  /// buffer into the user's current upright display orientation.
+  static int computeAndroidFrameRotation({
+    required int width,
+    required int height,
+    required int sensorOrientation,
+    DeviceOrientation deviceOrientation = DeviceOrientation.portraitUp,
+    bool isFrontCamera = false,
+  }) {
+    final sensor = ((sensorOrientation % 360) + 360) % 360;
+    final display = displayRotationDegrees(deviceOrientation);
+    final raw = isFrontCamera
+        ? (sensor + display) % 360
+        : ((sensor - display) % 360 + 360) % 360;
+
+    final isPortraitDisplay = deviceOrientation == DeviceOrientation.portraitUp ||
+        deviceOrientation == DeviceOrientation.portraitDown;
+    final isPortraitBuffer = height > width;
+    if (isPortraitDisplay && isPortraitBuffer && (raw == 90 || raw == 270)) {
       return 0;
     }
-    return sensorOrientation % 360;
+    return raw;
+  }
+
+  /// Rotation that brings the camera buffer into upright (preview) space.
+  static int frameRotation(
+    CameraImage image,
+    int sensorOrientation, {
+    DeviceOrientation deviceOrientation = DeviceOrientation.portraitUp,
+    bool isFrontCamera = false,
+  }) {
+    if (kIsWeb) return 0;
+    if (defaultTargetPlatform == TargetPlatform.iOS) {
+      return IosVisionScannerService.computeFrameRotation(
+        width: image.width,
+        height: image.height,
+        sensorOrientation: sensorOrientation,
+        deviceOrientation: deviceOrientation,
+        isFrontCamera: isFrontCamera,
+      );
+    }
+    return computeAndroidFrameRotation(
+      width: image.width,
+      height: image.height,
+      sensorOrientation: sensorOrientation,
+      deviceOrientation: deviceOrientation,
+      isFrontCamera: isFrontCamera,
+    );
   }
 
   ScanInput? _toScanInput(
     CameraImage image, {
-    required int sensorOrientation,
+    required int rotation,
   }) {
     if (image.planes.isEmpty) return null;
-    final rotation = frameRotation(image, sensorOrientation);
 
     if (image.format.group == ImageFormatGroup.bgra8888) {
       final plane = image.planes.first;
@@ -260,6 +371,7 @@ class NativeDocumentEdgeService {
     await stop();
     await _frames.close();
     await _events.close();
+    await _readings.close();
   }
 }
 

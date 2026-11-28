@@ -46,6 +46,7 @@ class PdfImportService {
   static const int maxBytes = 50 * 1024 * 1024;
 
   Future<PickedPdf?> pickPdf() async {
+    final selectSw = Stopwatch()..start();
     FilePickerResult? result;
     try {
       result = await FilePicker.platform.pickFiles(
@@ -69,11 +70,17 @@ class PdfImportService {
       throw const PdfImportException(
           'Could not open the file picker. Please try again.');
     }
+    selectSw.stop();
+    developer.log(
+      '[perf.upload] stage=file_selection source=pdf ms=${selectSw.elapsedMilliseconds}',
+      name: 'perf.upload',
+    );
 
     if (result == null || result.files.isEmpty) {
       return null; // user cancelled
     }
 
+    final valSw = Stopwatch()..start();
     final picked = result.files.single;
     final path = picked.path;
     if (path == null || path.trim().isEmpty) {
@@ -108,9 +115,12 @@ class PdfImportService {
       throw const PdfImportException(
           'This file is not a valid PDF or may be corrupted.');
     }
+    valSw.stop();
+    developer.log(
+      '[perf.upload] stage=file_validation source=pdf bytes=$size ms=${valSw.elapsedMilliseconds}',
+      name: 'perf.upload',
+    );
 
-    developer.log('picked PDF "${picked.name}" (${size}B) at $path',
-        name: 'pdf');
     return PickedPdf(path: path, name: picked.name, sizeBytes: size);
   }
 

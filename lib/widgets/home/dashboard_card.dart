@@ -279,8 +279,9 @@ class _DashboardCardState extends State<DashboardCard>
   }
 }
 
-/// Vault hero for Launcher / Aqua / Clay — light glass card matching the Home
-/// mock: copy left, 3D vault art right. Readable in light and dark.
+/// Vault hero for Launcher / Aqua / Clay — light glass card with the 3D vault
+/// illustration on the left and copy + actions on the right. Shared across
+/// Android and iOS, readable in light and dark.
 class _ClayVaultHero extends StatelessWidget {
   const _ClayVaultHero({this.onCta});
 
@@ -293,6 +294,7 @@ class _ClayVaultHero extends StatelessWidget {
     final palette = AppPalette.of(context);
     final dark = palette.isDark;
     final l10n = AppLocalizations.of(context);
+    final textScale = MediaQuery.textScalerOf(context).scale(1.0);
 
     return LiquidGlass(
       borderRadius: BorderRadius.circular(AppRadius.large),
@@ -319,9 +321,9 @@ class _ClayVaultHero extends StatelessWidget {
               ),
             ),
           ),
-          // Soft teal wash behind the vault (right).
+          // Soft teal wash behind the 3D vault illustration (left).
           Positioned(
-            right: -28,
+            left: -28,
             top: -40,
             bottom: -40,
             width: 200,
@@ -340,7 +342,7 @@ class _ClayVaultHero extends StatelessWidget {
               ),
             ),
           ),
-          // Corner shield — matches the mock.
+          // Top-right protection verification badge.
           Positioned(
             top: 12,
             right: 12,
@@ -351,13 +353,42 @@ class _ClayVaultHero extends StatelessWidget {
             ),
           ),
           Padding(
-            padding: const EdgeInsets.fromLTRB(16, 18, 10, 18),
+            padding: const EdgeInsets.fromLTRB(10, 18, 16, 18),
             child: LayoutBuilder(
               builder: (context, constraints) {
-                // Keep copy + art on one row (same as other themes) —
-                // shrink art / title instead of stacking on narrow widths.
-                final titleSize = constraints.maxWidth < 300 ? 17.0 : 21.0;
-                final artW = (constraints.maxWidth * 0.44).clamp(115.0, 195.0);
+                final maxW = constraints.maxWidth;
+                final stackFallback =
+                    maxW < 235 || (textScale >= 1.55 && maxW < 310);
+                final compact = maxW < 320 || textScale > 1.2;
+                final titleSize = maxW < 290
+                    ? 16.5
+                    : compact
+                        ? 18.0
+                        : 20.5;
+                final artW = stackFallback
+                    ? (maxW * 0.52).clamp(108.0, 150.0)
+                    : (maxW * (compact ? 0.36 : 0.40)).clamp(92.0, 175.0);
+                final gap = compact ? 8.0 : 12.0;
+
+                final art = SizedBox(
+                  width: artW,
+                  child: Center(
+                    child: AspectRatio(
+                      aspectRatio: 595 / 570,
+                      child: Image.asset(
+                        _asset,
+                        fit: BoxFit.contain,
+                        filterQuality: FilterQuality.high,
+                        errorBuilder: (_, _, _) => Icon(
+                          Icons.shield_rounded,
+                          color: AppColors.primaryGreen,
+                          size: 56,
+                        ),
+                      ),
+                    ),
+                  ),
+                );
+
                 final copy = _copy(
                   palette: palette,
                   titleSize: titleSize,
@@ -365,31 +396,29 @@ class _ClayVaultHero extends StatelessWidget {
                   headline: l10n.t('vaultFullyProtected'),
                   subtitle: l10n.t('vaultBackedUpSubtitle'),
                   ctaLabel: l10n.t('viewDocuments'),
+                  compact: compact,
+                  reserveTopRightBadge: !stackFallback,
                 );
-                final art = SizedBox(
-                  width: artW,
-                  child: AspectRatio(
-                    aspectRatio: 595 / 570,
-                    child: Image.asset(
-                      _asset,
-                      fit: BoxFit.contain,
-                      filterQuality: FilterQuality.high,
-                      errorBuilder: (_, _, _) => Icon(
-                        Icons.shield_rounded,
-                        color: AppColors.primaryGreen,
-                        size: 56,
-                      ),
-                    ),
-                  ),
-                );
+
+                if (stackFallback) {
+                  return Column(
+                    mainAxisSize: MainAxisSize.min,
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      Center(child: art),
+                      const SizedBox(height: 12),
+                      copy,
+                    ],
+                  );
+                }
 
                 return IntrinsicHeight(
                   child: Row(
                     crossAxisAlignment: CrossAxisAlignment.center,
                     children: [
-                      Expanded(child: copy),
-                      const SizedBox(width: 6),
                       art,
+                      SizedBox(width: gap),
+                      Expanded(child: copy),
                     ],
                   ),
                 );
@@ -408,24 +437,31 @@ class _ClayVaultHero extends StatelessWidget {
     required String headline,
     required String subtitle,
     required String ctaLabel,
+    required bool compact,
+    required bool reserveTopRightBadge,
   }) {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       mainAxisAlignment: MainAxisAlignment.center,
       children: [
-        Text(
-          eyebrow,
-          style: TextStyle(
-            color: AppColors.primaryGreen,
-            fontSize: 11,
-            fontWeight: FontWeight.w800,
-            letterSpacing: 1.4,
+        Padding(
+          padding: EdgeInsets.only(right: reserveTopRightBadge ? 20 : 0),
+          child: Text(
+            eyebrow,
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: TextStyle(
+              color: AppColors.primaryGreen,
+              fontSize: 11,
+              fontWeight: FontWeight.w800,
+              letterSpacing: 1.4,
+            ),
           ),
         ),
         const SizedBox(height: 6),
         Text(
           headline,
-          maxLines: 2,
+          maxLines: compact ? 3 : 2,
           overflow: TextOverflow.ellipsis,
           style: TextStyle(
             color: palette.textPrimary,
@@ -438,11 +474,11 @@ class _ClayVaultHero extends StatelessWidget {
         const SizedBox(height: 6),
         Text(
           subtitle,
-          maxLines: 2,
+          maxLines: compact ? 3 : 2,
           overflow: TextOverflow.ellipsis,
           style: TextStyle(
             color: palette.textSecondary,
-            fontSize: 13,
+            fontSize: compact ? 12.5 : 13,
             fontWeight: FontWeight.w500,
             height: 1.35,
           ),
@@ -452,7 +488,7 @@ class _ClayVaultHero extends StatelessWidget {
           mainAxisSize: MainAxisSize.min,
           children: [
             Flexible(child: _HeroCta(onTap: onCta, label: ctaLabel)),
-            const SizedBox(width: 10),
+            SizedBox(width: compact ? 8 : 10),
             _FingerprintOption(palette: palette),
           ],
         ),

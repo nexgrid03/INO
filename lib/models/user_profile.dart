@@ -47,17 +47,25 @@ class UserProfile {
   /// Builds a [UserProfile] from a row returned by Supabase (a `Map`).
   /// The keys are the exact column names from the database.
   factory UserProfile.fromMap(Map<String, dynamic> map) {
+    final id = (map['id'] as String?)?.trim() ?? '';
+    final authUserId = (map['auth_user_id'] as String?)?.trim() ?? '';
+    if (id.isEmpty || authUserId.isEmpty) {
+      throw const FormatException('Invalid profile row: missing identifier');
+    }
+    final now = DateTime.now().toUtc();
     return UserProfile(
-      id: map['id'] as String,
-      authUserId: map['auth_user_id'] as String,
-      fullName: map['full_name'] as String,
-      email: map['email'] as String,
+      id: id,
+      authUserId: authUserId,
+      fullName: (map['full_name'] as String?) ?? '',
+      email: (map['email'] as String?) ?? '',
       phone: map['phone'] as String?,
       profilePhoto: map['profile_photo'] as String?,
       preferredLanguage: (map['preferred_language'] as String?) ?? 'en',
       biometricEnabled: (map['biometric_enabled'] as bool?) ?? false,
-      createdAt: DateTime.parse(map['created_at'] as String),
-      updatedAt: DateTime.parse(map['updated_at'] as String),
+      createdAt:
+          DateTime.tryParse((map['created_at'] as String?) ?? '') ?? now,
+      updatedAt:
+          DateTime.tryParse((map['updated_at'] as String?) ?? '') ?? now,
     );
   }
 }
