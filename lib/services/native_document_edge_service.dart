@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:math' as math;
 import 'dart:typed_data';
 import 'dart:ui' show Offset, Size;
 
@@ -258,8 +259,8 @@ class NativeDocumentEdgeService {
   }
 
   /// Returns true if [corners] corresponds to an uncontained background surface
-  /// (e.g. a desk, table, or wall) touching camera viewport borders.
-  static bool isBorderSurface(List<Offset> corners, {double margin = 0.035}) {
+  /// (e.g. a desk, table, or wall) flush against camera viewport borders.
+  static bool isBorderSurface(List<Offset> corners, {double margin = 0.015}) {
     if (corners.length != 4) return false;
     int borderSides = 0;
     for (int i = 0; i < 4; i++) {
@@ -272,9 +273,9 @@ class NativeDocumentEdgeService {
         borderSides++;
       }
     }
-    if (borderSides >= 3) return true;
+    if (borderSides >= 4) return true;
     final area = DocumentDetectionTracker.polygonArea(corners);
-    if (borderSides >= 2 && area > 0.65) return true;
+    if (borderSides >= 3 && area > 0.85) return true;
     return false;
   }
 
@@ -361,7 +362,41 @@ class NativeDocumentEdgeService {
     }
 
     // YUV420 — detector uses luma only; chroma can be empty placeholders.
+    // On high-res Android streams (e.g. ResolutionPreset.max -> 1080p/4K),
+    // stride-downsample luma so normalized edge detection stays fast & low-RAM
+    // while camera.takePicture() captures at full sensor resolution.
     final y = image.planes[0];
+    if (!_isIOS && math.max(image.width, image.height) > 1280) {
+      final step = math.max(2, (math.max(image.width, image.height) / 960).ceil());
+      final dw = image.width ~/ step;
+      final dh = image.height ~/ step;
+      if (dw >= 64 && dh >= 64) {
+        final yBytes = y.bytes;
+        final rowStride = y.bytesPerRow;
+        final pixStride = y.bytesPerPixel ?? 1;
+        final down = Uint8List(dw * dh);
+        for (int dy = 0; dy < dh; dy++) {
+          final srcRow = dy * step * rowStride;
+          final dstRow = dy * dw;
+          for (int dx = 0; dx < dw; dx++) {
+            final idx = srcRow + dx * step * pixStride;
+            down[dstRow + dx] = idx < yBytes.length ? yBytes[idx] : 0;
+          }
+        }
+        return ScanInput.yuvFrame(
+          width: dw,
+          height: dh,
+          rotation: rotation,
+          yBytes: down,
+          uBytes: Uint8List(0),
+          vBytes: Uint8List(0),
+          yRowStride: dw,
+          uvRowStride: 0,
+          uvPixelStride: 1,
+        );
+      }
+    }
+
     final Uint8List uBytes;
     final Uint8List vBytes;
     int uvRowStride = 0;

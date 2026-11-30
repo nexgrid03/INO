@@ -925,7 +925,7 @@ void main() {
     });
   });
 
-  group('5. Manual-only shutter enforcement', () {
+  group('5. Manual-only shutter enforcement & Android/iOS isolation', () {
     test('ScannerScreen source has zero automatic shutter triggers and zero Auto/Manual toggle', () {
       final source =
           File('lib/screens/scan/scanner_screen.dart').readAsStringSync();
@@ -937,6 +937,101 @@ void main() {
       expect(source.contains('shouldAutoCapture'), isFalse);
       expect(source.contains('Auto capture'), isFalse);
       expect(source.contains('DocumentDetectionTracker'), isTrue);
+    });
+
+    test('Close-up portrait page touching 2 edges is allowed on Android while full-frame clutter is rejected', () {
+      const closeupQuad = [
+        Offset(0.02, 0.06),
+        Offset(0.98, 0.06),
+        Offset(0.98, 0.92),
+        Offset(0.02, 0.92),
+      ];
+      expect(
+        NativeDocumentEdgeService.isBorderSurface(closeupQuad),
+        isFalse,
+        reason: '2-edge close-up document (~83% area) must not be discarded',
+      );
+      expect(
+        DocumentDetectionTracker.isValidDocumentQuad(closeupQuad),
+        isTrue,
+      );
+      expect(
+        NativeDocumentEdgeService.isBorderSurface(const [
+          Offset(0.0, 0.0),
+          Offset(1.0, 0.0),
+          Offset(1.0, 1.0),
+          Offset(0.0, 1.0),
+        ]),
+        isTrue,
+      );
+    });
+
+    test('Chroma separation detects white document on equal-brightness colored desk', () {
+      const doc = Rect.fromLTRB(0.18, 0.14, 0.82, 0.86);
+      final yBytes = Uint8List(_w * _h);
+      final cw = _w ~/ 2;
+      final ch = _h ~/ 2;
+      final uBytes = Uint8List(cw * ch);
+      final vBytes = Uint8List(cw * ch);
+      for (int y = 0; y < _h; y++) {
+        for (int x = 0; x < _w; x++) {
+          // Equal luma everywhere (~205), so luma-only detection sees ~0 contrast.
+          yBytes[y * _w + x] = 205;
+        }
+      }
+      for (int cy = 0; cy < ch; cy++) {
+        for (int cx = 0; cx < cw; cx++) {
+          final p = Offset((cx * 2) / _w, (cy * 2) / _h);
+          final inside = doc.contains(p);
+          // White paper has neutral chroma (128, 128); tan/warm desk has warm chroma (92, 162).
+          uBytes[cy * cw + cx] = inside ? 128 : 92;
+          vBytes[cy * cw + cx] = inside ? 128 : 162;
+        }
+      }
+      final frame = CameraImage.fromPlatformInterface(
+        CameraImageData(
+          format: const CameraImageFormat(ImageFormatGroup.yuv420, raw: 35),
+          width: _w,
+          height: _h,
+          planes: [
+            CameraImagePlane(bytes: yBytes, bytesPerRow: _w, bytesPerPixel: 1),
+            CameraImagePlane(bytes: uBytes, bytesPerRow: cw, bytesPerPixel: 1),
+            CameraImagePlane(bytes: vBytes, bytesPerRow: cw, bytesPerPixel: 1),
+          ],
+        ),
+      );
+
+      final signal = LiveDocumentDetector().analyze(frame);
+      expect(signal.corners, hasLength(4),
+          reason: 'Neutral white page on equal-brightness colored background must detect via chroma');
+      for (final truth in [
+        doc.topLeft,
+        doc.topRight,
+        doc.bottomRight,
+        doc.bottomLeft,
+      ]) {
+        expect(_nearestCornerDist(truth, signal.corners!), lessThan(0.10));
+      }
+    });
+
+    test('Noisy textured background without a document is rejected', () {
+      // High-frequency wood-grain / speckle background with no paper quad.
+      final noisy = _yuvFrame((x, y) {
+        final grain = ((x * 7 + y * 13) % 19) - 9;
+        return (135 + grain).clamp(0, 255);
+      });
+      final signal = LiveDocumentDetector().analyze(noisy);
+      expect(signal.corners, isNull);
+    });
+
+    test('Android resolution & native primary fixes preserve iOS scanner path intact', () {
+      final scannerSrc =
+          File('lib/screens/scan/scanner_screen.dart').readAsStringSync();
+      expect(scannerSrc.contains('ResolutionPreset.veryHigh'), isTrue);
+      expect(scannerSrc.contains('ResolutionPreset.max'), isTrue);
+      expect(scannerSrc.contains('!inRecovery'), isTrue);
+      expect(scannerSrc.contains('_kNativeRecoveryProbeInterval'), isTrue);
+      expect(scannerSrc.contains('_processIosVisionFrame'), isTrue);
     });
   });
 }

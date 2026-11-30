@@ -3,12 +3,15 @@ import 'dart:io';
 import 'dart:math' as math;
 import 'dart:typed_data';
 
+import 'package:flutter/foundation.dart'
+    show TargetPlatform, defaultTargetPlatform, kIsWeb;
 import 'package:path_provider/path_provider.dart';
 import 'package:pdf/pdf.dart';
 import 'package:pdf/widgets.dart' as pw;
 
 import 'document_file_service.dart';
 import 'image_enhancer.dart';
+import 'scan_capture_processor.dart';
 
 /// Assembles a multi-page scan into ONE optimized PDF (the WhatsApp / Adobe
 /// Scan "Scan Page 1 … Page N → single PDF" behaviour).
@@ -28,6 +31,10 @@ class ScanPdfService {
   /// Maximum byte size (600 KB) for an already-upright, dimension-capped JPEG
   /// to embed directly into the PDF without recompressing.
   static const int _kDirectEmbedMaxBytes = 600 * 1024;
+  static const int _kAndroidDirectEmbedMaxBytes = 1536 * 1024;
+
+  static bool get _isAndroid =>
+      !kIsWeb && defaultTargetPlatform == TargetPlatform.android;
 
   /// Maximum concurrent page-optimization isolates per batch (bounds peak RAM).
   static const int _kParallelBatchSize = 4;
@@ -110,17 +117,23 @@ class ScanPdfService {
       final file = File(path);
       if (!await file.exists()) return null;
 
+      final int maxDirectDim = _isAndroid
+          ? ScanCaptureProcessor.kAndroidMaxCaptureDimension
+          : _kDirectEmbedMaxDim;
+      final int maxDirectBytes =
+          _isAndroid ? _kAndroidDirectEmbedMaxBytes : _kDirectEmbedMaxBytes;
+
       final ext = DocumentFileService.extensionOf(path);
       final length = await file.length();
       if ((ext == 'jpg' || ext == 'jpeg') &&
           length > 0 &&
-          length <= _kDirectEmbedMaxBytes) {
+          length <= maxDirectBytes) {
         final header = await DocumentFileService.inspectJpegHeader(file);
         if (header != null &&
             header.orientation == 1 &&
             header.width > 0 &&
             header.height > 0 &&
-            math.max(header.width, header.height) <= _kDirectEmbedMaxDim) {
+            math.max(header.width, header.height) <= maxDirectDim) {
           final bytes = await file.readAsBytes();
           return _PreparedPdfPage(
             bytes: bytes,
@@ -131,7 +144,11 @@ class ScanPdfService {
       }
 
       // One isolate decode only — orientation baked, dimension capped, recompressed.
-      final optimized = await ImageEnhancer.optimizeForPdfSized(path);
+      final optimized = await ImageEnhancer.optimizeForPdfSized(
+        path,
+        maxDim: maxDirectDim,
+        quality: _isAndroid ? 92 : 90,
+      );
       final bytes = await File(optimized.path).readAsBytes();
       final isLandscape =
           optimized.width > 0 && optimized.width > optimized.height;

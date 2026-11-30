@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:developer' as developer;
 import 'dart:io';
+import 'dart:math' as math;
 
 import 'package:camera/camera.dart';
 import 'package:document_scan/document_scan.dart' show DetectionSensitivity;
@@ -313,10 +314,11 @@ class _ScannerScreenState extends State<ScannerScreen>
     );
     final isIOS = !kIsWeb && defaultTargetPlatform == TargetPlatform.iOS;
     // 1080p (veryHigh) on iOS for sharp stills without 12MP BGRA stream copies;
-    // high on Android to keep live YUV analysis fast and memory bounded.
+    // max on Android so takePicture() captures full-sensor sharp documents
+    // (preserving stale-cache recovery semantics on initialize failure).
     final controller = CameraController(
       back,
-      isIOS ? ResolutionPreset.veryHigh : ResolutionPreset.high,
+      isIOS ? ResolutionPreset.veryHigh : ResolutionPreset.max,
       enableAudio: false,
       imageFormatGroup:
           isIOS ? ImageFormatGroup.bgra8888 : ImageFormatGroup.yuv420,
@@ -459,13 +461,6 @@ class _ScannerScreenState extends State<ScannerScreen>
     _lastNativeEventAt = DateTime.now();
     _updateAnalysisSize(reading.frameSize);
 
-    // If tracker is currently stably locked on localFallback, do not let
-    // asynchronous native OpenCV events cause ping-pong revalidation jitter.
-    if (_tracker.activeCorners != null &&
-        _tracker.activeSource == DocumentDetectionSource.localFallback) {
-      return;
-    }
-
     if (reading.isDetected) {
       _nativeEmptyStreak = 0;
       _localDetector.reset();
@@ -474,6 +469,12 @@ class _ScannerScreenState extends State<ScannerScreen>
     }
 
     _nativeEmptyStreak++;
+    // While actively locked on localFallback, don't let native empty ticks
+    // disrupt local tracking; let `_onFrame` manage missed frames.
+    if (_tracker.activeCorners != null &&
+        _tracker.activeSource == DocumentDetectionSource.localFallback) {
+      return;
+    }
     // Once native OpenCV reports consecutive empty frames, `_onFrame` owns
     // feeding `_tracker` via the local fallback (both hits AND misses) so the
     // two engines never race on missed-frame counts.
@@ -628,23 +629,45 @@ class _ScannerScreenState extends State<ScannerScreen>
     );
     _updateAnalysisSize(uprightSize);
 
-    // If tracker is actively locked on native OpenCV, keep letting native OpenCV own tracking:
-    final lockedOnNative = _tracker.activeCorners != null &&
-        _tracker.activeSource == DocumentDetectionSource.androidNativeOpenCv;
-    if (lockedOnNative && _useNativeEdges && !_nativeEdges.shouldFallback) {
-      _nativeEdges.pushFrame(
-        image,
-        sensorOrientation: sensorOrientation,
-        deviceOrientation: devOrientation,
-        isFrontCamera: isFrontCamera,
-      );
-      return;
+    if (_useNativeEdges && !_nativeEdges.shouldFallback) {
+      final now = DateTime.now();
+      final lastActivity = _lastNativeEventAt ?? _detectionStartedAt ?? now;
+      final nativeSilent =
+          now.difference(lastActivity) >= _kNativeSilenceRecovery;
+      final inRecovery =
+          _nativeEmptyStreak >= _kNativeEmptyBeforeRecovery || nativeSilent;
+
+      if (!inRecovery) {
+        // Primary native OpenCV path — keeps native edge detection first-class
+        // across complex/textured backgrounds without local-detector lock-out.
+        _nativeEdges.pushFrame(
+          image,
+          sensorOrientation: sensorOrientation,
+          deviceOrientation: devOrientation,
+          isFrontCamera: isFrontCamera,
+        );
+        return;
+      }
+
+      // While local recovery is active, probe native OpenCV at a low cadence so
+      // it can cleanly reclaim (with full tracker revalidation) when ready.
+      if (_lastNativeProbeAt == null ||
+          now.difference(_lastNativeProbeAt!) >= _kNativeRecoveryProbeInterval) {
+        _lastNativeProbeAt = now;
+        _nativeEdges.pushFrame(
+          image,
+          sensorOrientation: sensorOrientation,
+          deviceOrientation: devOrientation,
+          isFrontCamera: isFrontCamera,
+        );
+      }
     }
 
-    // Run local detector with comprehensive multi-strategy edge, contrast, and
-    // illumination analysis (handles white paper on white background & difficult scenes):
+    // Local recovery/fallback detector (runs when OpenCV misses on low-contrast
+    // white-on-white, curved notebooks, or warm/colored surfaces).
     final signal = _localDetector.analyze(image);
     final rawCorners = signal.corners;
+    final DocumentFrameReading reading;
     if (rawCorners != null && rawCorners.length == 4) {
       final uprightCorners = [
         for (final c in rawCorners)
@@ -654,41 +677,20 @@ class _ScannerScreenState extends State<ScannerScreen>
             mirror: false,
           ),
       ];
-      final reading = DocumentFrameReading.detected(
+      reading = DocumentFrameReading.detected(
         corners: uprightCorners,
         source: DocumentDetectionSource.localFallback,
         frameSize: uprightSize,
         appliedRotationDegrees: rotDeg,
         confidence: signal.confidence,
       );
-      _applyTrackingDecision(_tracker.addReading(reading));
-      return;
-    }
-
-    // Local detector found no candidate; probe native OpenCV if available
-    if (_useNativeEdges && !_nativeEdges.shouldFallback) {
-      _nativeEdges.pushFrame(
-        image,
-        sensorOrientation: sensorOrientation,
-        deviceOrientation: devOrientation,
-        isFrontCamera: isFrontCamera,
+    } else {
+      reading = DocumentFrameReading.empty(
+        source: DocumentDetectionSource.localFallback,
+        frameSize: uprightSize,
+        appliedRotationDegrees: rotDeg,
       );
-      if (_nativeEmptyStreak >= _kNativeEmptyBeforeRecovery) {
-        final reading = DocumentFrameReading.empty(
-          source: DocumentDetectionSource.localFallback,
-          frameSize: uprightSize,
-          appliedRotationDegrees: rotDeg,
-        );
-        _applyTrackingDecision(_tracker.addReading(reading));
-      }
-      return;
     }
-
-    final reading = DocumentFrameReading.empty(
-      source: DocumentDetectionSource.localFallback,
-      frameSize: uprightSize,
-      appliedRotationDegrees: rotDeg,
-    );
     _applyTrackingDecision(_tracker.addReading(reading));
   }
 
@@ -814,10 +816,21 @@ class _ScannerScreenState extends State<ScannerScreen>
       }
       setState(() => _state = ScannerState.capturing);
 
-      // Give AF time to converge if we just metered, otherwise keep settle brief.
-      await Future<void>.delayed(
-        Duration(milliseconds: needsFreshFocus ? 280 : (isIOS ? 100 : 120)),
-      );
+      // Give AF time to converge before taking the still frame.
+      // On Android CameraX, also ensure a very recently triggered meter pulse
+      // has at least ~360 ms total converge time so text isn't mid-sweep.
+      final int settleMs;
+      if (isIOS) {
+        settleMs = needsFreshFocus ? 280 : 100;
+      } else if (needsFreshFocus) {
+        settleMs = 420;
+      } else {
+        final elapsedSinceMeter = _lastFocusMeterAt == null
+            ? 400
+            : DateTime.now().difference(_lastFocusMeterAt!).inMilliseconds;
+        settleMs = math.max(180, 380 - elapsedSinceMeter).clamp(180, 380);
+      }
+      await Future<void>.delayed(Duration(milliseconds: settleMs));
       if (!mounted) return;
       if (!controller.value.isInitialized) {
         throw StateError('camera not ready');

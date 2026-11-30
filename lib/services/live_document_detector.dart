@@ -76,6 +76,10 @@ class LiveDocumentDetector {
   final Int32List _grayTmp = Int32List(_cellCount);
   final Int32List _gradSmooth = Int32List(_cellCount);
   final Int32List _gradPaper = Int32List(_cellCount);
+  final Int32List _chroma = Int32List(_cellCount);
+  final Int32List _chromaSmooth = Int32List(_cellCount);
+  final Int32List _gradChroma = Int32List(_cellCount);
+  bool _hasChroma = false;
   final Int32List _integral = Int32List((_grid + 1) * (_grid + 1));
   final Uint8List _mask = Uint8List(_cellCount);
   final Uint8List _scratch = Uint8List(_cellCount);
@@ -120,19 +124,78 @@ class LiveDocumentDetector {
     if (rw < 8 || rh < 8) return DocumentSignal.none;
 
     final samples = _samples;
+    final chroma = _chroma;
+    final bool hasUvPlanes = !bgra &&
+        image.planes.length >= 2 &&
+        image.planes[1].bytes.isNotEmpty;
+    final Uint8List? uBytes = hasUvPlanes ? image.planes[1].bytes : null;
+    final Uint8List? vBytes = hasUvPlanes
+        ? (image.planes.length >= 3 && image.planes[2].bytes.isNotEmpty
+            ? image.planes[2].bytes
+            : image.planes[1].bytes)
+        : null;
+    final int uRowStride = hasUvPlanes ? image.planes[1].bytesPerRow : 0;
+    final int uPixStride = hasUvPlanes
+        ? (image.planes[1].bytesPerPixel ??
+            (image.planes.length == 2 ? 2 : 1))
+        : 1;
+    final int vRowStride = hasUvPlanes
+        ? (image.planes.length >= 3
+            ? image.planes[2].bytesPerRow
+            : uRowStride)
+        : 0;
+    final int vPixStride = hasUvPlanes
+        ? (image.planes.length >= 3
+            ? (image.planes[2].bytesPerPixel ?? 1)
+            : uPixStride)
+        : 1;
+    final int vOffsetInPlane =
+        (hasUvPlanes && image.planes.length == 2) ? 1 : 0;
+
+    int sampleLuma(int px, int py) {
+      final idx = py * rowStride + px * pixStride;
+      if (idx < 0 || idx >= bytes.length) return 0;
+      return bgra ? _bgraLuma(bytes, idx) : bytes[idx];
+    }
+
+    int maxChromaSeen = 0;
+    final int stepX = math.max(1, (rw / (_grid * 2.0)).floor());
+    final int stepY = math.max(1, (rh / (_grid * 2.0)).floor());
+
     for (int gy = 0; gy < _grid; gy++) {
       final int py = (y0 + ((gy + 0.5) * rh / _grid)).floor().clamp(0, h - 1);
-      final int rowBase = py * rowStride;
+      final int py2 = (py + stepY).clamp(0, h - 1);
       for (int gx = 0; gx < _grid; gx++) {
         final int px = (x0 + ((gx + 0.5) * rw / _grid)).floor().clamp(0, w - 1);
-        final int idx = rowBase + px * pixStride;
-        samples[gy * _grid + gx] = bgra
-            ? _bgraLuma(bytes, idx)
-            : (idx >= 0 && idx < bytes.length)
-                ? bytes[idx]
-                : 0;
+        final int px2 = (px + stepX).clamp(0, w - 1);
+        final cellIdx = gy * _grid + gx;
+        // 2x2 spatial box average prevents single-pixel aliasing on grain/text.
+        samples[cellIdx] = (sampleLuma(px, py) +
+                sampleLuma(px2, py) +
+                sampleLuma(px, py2) +
+                sampleLuma(px2, py2)) >>
+            2;
+
+        if (uBytes != null && vBytes != null && uRowStride > 0 && vRowStride > 0) {
+          final int uIdx = (py >> 1) * uRowStride + (px >> 1) * uPixStride;
+          final int vIdx =
+              (py >> 1) * vRowStride + (px >> 1) * vPixStride + vOffsetInPlane;
+          if (uIdx >= 0 &&
+              uIdx < uBytes.length &&
+              vIdx >= 0 &&
+              vIdx < vBytes.length) {
+            final int c = (uBytes[uIdx] - 128).abs() + (vBytes[vIdx] - 128).abs();
+            chroma[cellIdx] = c;
+            if (c > maxChromaSeen) maxChromaSeen = c;
+          } else {
+            chroma[cellIdx] = 0;
+          }
+        } else {
+          chroma[cellIdx] = 0;
+        }
       }
     }
+    _hasChroma = hasUvPlanes && maxChromaSeen >= 8;
 
     return _analyzeSampledGrid(
       rx: x0 / w,
@@ -159,17 +222,31 @@ class LiveDocumentDetector {
     if (rw < 8 || rh < 8) return DocumentSignal.none;
 
     final samples = _samples;
+    final chroma = _chroma;
+    int maxChromaSeen = 0;
+    final int stepX = math.max(1, (rw / (_grid * 2.0)).floor());
+    final int stepY = math.max(1, (rh / (_grid * 2.0)).floor());
     for (int gy = 0; gy < _grid; gy++) {
       final int py = (y0 + ((gy + 0.5) * rh / _grid)).floor().clamp(0, h - 1);
+      final int py2 = (py + stepY).clamp(0, h - 1);
       for (int gx = 0; gx < _grid; gx++) {
         final int px = (x0 + ((gx + 0.5) * rw / _grid)).floor().clamp(0, w - 1);
-        final p = image.getPixel(px, py);
-        final r = p.r.toInt();
-        final g = p.g.toInt();
-        final b = p.b.toInt();
-        samples[gy * _grid + gx] = (r * 77 + g * 150 + b * 29) >> 8;
+        final int px2 = (px + stepX).clamp(0, w - 1);
+        final p1 = image.getPixel(px, py);
+        final p2 = image.getPixel(px2, py);
+        final p3 = image.getPixel(px, py2);
+        final p4 = image.getPixel(px2, py2);
+        final r = (p1.r + p2.r + p3.r + p4.r).toInt() >> 2;
+        final g = (p1.g + p2.g + p3.g + p4.g).toInt() >> 2;
+        final b = (p1.b + p2.b + p3.b + p4.b).toInt() >> 2;
+        final cellIdx = gy * _grid + gx;
+        samples[cellIdx] = (r * 77 + g * 150 + b * 29) >> 8;
+        final c = (r - g).abs() + (g - b).abs();
+        chroma[cellIdx] = c;
+        if (c > maxChromaSeen) maxChromaSeen = c;
       }
     }
+    _hasChroma = maxChromaSeen >= 8;
 
     return _analyzeSampledGrid(
       rx: x0 / w,
@@ -243,6 +320,10 @@ class LiveDocumentDetector {
     _grayClose3x3(samples, _grayTmp, _paperSmooth);
     _sobelMagnitude(_smooth, _gradSmooth);
     _sobelMagnitude(_paperSmooth, _gradPaper);
+    if (_hasChroma) {
+      _boxBlur3x3(_chroma, _chromaSmooth);
+      _sobelMagnitude(_chromaSmooth, _gradChroma);
+    }
 
     // 3) Run multi-strategy candidate generation and pick the best verified quad.
     final shape = _detectBestCandidate(
@@ -346,15 +427,21 @@ class LiveDocumentDetector {
       gradSum += _gradPaper[i];
     }
     final meanGrad = gradSum / _cellCount;
-    if (dynamicRange < 8 && meanGrad < 3.0) {
+    bool hasChromaContrast = false;
+    if (_hasChroma) {
+      final cRing = _outerRingStats(_chromaSmooth);
+      final cCore = _interiorStats(_chromaSmooth);
+      hasChromaContrast = cRing.median >= 12 && (cRing.median - cCore.p25) >= 10;
+    }
+    if (dynamicRange < 8 && meanGrad < 3.0 && !hasChromaContrast) {
       return null;
     }
 
     // ---- Strategy 1A: Outer-ring adaptive contrast silhouette ----
     // Handles framed bright-on-dark, dark-on-light, and white-on-light pages.
     final brightRingDelta = coreStats.p75 - ringStats.median;
-    if (brightRingDelta >= 5) {
-      final thresh = (brightRingDelta * 0.40).round().clamp(4, 24);
+    if (brightRingDelta >= 8) {
+      final thresh = (brightRingDelta * 0.42).round().clamp(6, 24);
       final bg = ringStats.median;
       for (int i = 0; i < _cellCount; i++) {
         _mask[i] = (_paperSmooth[i] - bg) >= thresh ? 1 : 0;
@@ -440,7 +527,7 @@ class LiveDocumentDetector {
     // diagonal shadows across the page while remaining zero on smooth ramps.
     _buildIntegral(_paperSmooth, _integral);
     const int radius = 22;
-    final double normCut = (brightRingDelta >= 14) ? 8.0 : 4.5;
+    final double normCut = (brightRingDelta >= 14) ? 8.0 : 6.0;
     for (int gy = 0; gy < _grid; gy++) {
       final y1 = (gy - radius).clamp(0, _grid);
       final y2 = (gy + radius + 1).clamp(0, _grid);
@@ -471,13 +558,11 @@ class LiveDocumentDetector {
     // ---- Strategy 3: Edge-enclosed region (white paper on white/light desk) ----
     // When paper and desk have nearly identical brightness (<15 luma diff), a
     // thin border shadow/bevel forms a closed gradient loop around the sheet.
-    final edgeThresh = math.max(5, (meanGrad * 0.85).round()).clamp(5, 18);
+    final edgeThresh = math.max(7, (meanGrad * 1.35).round()).clamp(7, 26);
     for (int i = 0; i < _cellCount; i++) {
       _mask[i] = _gradPaper[i] >= edgeThresh ? 1 : 0;
     }
     _dilate(_mask, _scratch);
-    _dilate(_scratch, _mask);
-    _erode(_mask, _scratch);
     _erode(_scratch, _mask);
     _fillEnclosedInterior(_mask);
     _collectBlobs(
@@ -491,6 +576,32 @@ class LiveDocumentDetector {
       maxComponents: 2,
       closeMask: false,
     );
+
+    // ---- Strategy 4: Chroma-neutral paper vs colored/wood/fabric surface ----
+    // When a light/white document rests on a warm wood, beige, green, or
+    // patterned colored background with similar luminance, chroma separates them.
+    if (_hasChroma) {
+      final chromaRing = _outerRingStats(_chromaSmooth);
+      final chromaCore = _interiorStats(_chromaSmooth);
+      final chromaDelta = chromaRing.median - chromaCore.p25;
+      if (chromaRing.median >= 12 && chromaDelta >= 10) {
+        final cThresh = (chromaDelta * 0.42).round().clamp(6, 28);
+        final bgChroma = chromaRing.median;
+        for (int i = 0; i < _cellCount; i++) {
+          _mask[i] = (bgChroma - _chromaSmooth[i]) >= cThresh ? 1 : 0;
+        }
+        _collectBlobs(
+          candidates: candidates,
+          sourceGrid: _chromaSmooth,
+          gradGrid: _gradChroma,
+          rx: rx,
+          ry: ry,
+          rw: rw,
+          rh: rh,
+          maxComponents: 2,
+        );
+      }
+    }
 
     if (candidates.isEmpty) return null;
 
@@ -678,7 +789,7 @@ class LiveDocumentDetector {
     if (visibleSides <= 0) return null;
     final minSupported = visibleSides >= 3 ? 3 : visibleSides;
     if (edgeCheck.supportedSides < minSupported) return null;
-    if (edgeCheck.meanStrength < 5.0) return null;
+    if (edgeCheck.meanStrength < 6.0) return null;
 
     // 4) Candidate ranking score + calibrated confidence.
     final double quadArea = DocumentDetectionTracker.polygonArea(paddedQuad);

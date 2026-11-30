@@ -195,8 +195,8 @@ class DocumentDetectionTracker {
     final area = polygonArea(ordered);
     if (area < minArea || area > maxArea) return false;
 
-    // Reject an uncontained surface (table, desk, wall) where multiple edges lie
-    // flush along the camera sensor borders.
+    // Reject a full-viewport frame box (all 4 sides flush with camera edges)
+    // which typically indicates a wall, table, or blank surface filling the view.
     var minX = 1.0, maxX = 0.0, minY = 1.0, maxY = 0.0;
     for (final p in ordered) {
       if (p.dx < minX) minX = p.dx;
@@ -207,19 +207,6 @@ class DocumentDetectionTracker {
     if (minX <= 0.015 && maxX >= 0.985 && minY <= 0.015 && maxY >= 0.985) {
       return false;
     }
-    int borderSides = 0;
-    for (int i = 0; i < 4; i++) {
-      final a = ordered[i];
-      final b = ordered[(i + 1) % 4];
-      if ((a.dx <= 0.025 && b.dx <= 0.025) ||
-          (a.dx >= 0.975 && b.dx >= 0.975) ||
-          (a.dy <= 0.025 && b.dy <= 0.025) ||
-          (a.dy >= 0.975 && b.dy >= 0.975)) {
-        borderSides++;
-      }
-    }
-    if (borderSides >= 3) return false;
-    if (borderSides >= 2 && area > 0.72) return false;
 
     final topW = (ordered[1] - ordered[0]).distance;
     final bottomW = (ordered[2] - ordered[3]).distance;
