@@ -60,15 +60,14 @@ class AppPreload {
   AppPreload._();
   static final AppPreload instance = AppPreload._();
 
-  /// The longest the splash will hold for the warm-up.
+  /// The longest the splash will hold for the warm-up after animation finishes.
   ///
   /// Balanced against a deliberately quick brand intro (800ms + a 180ms exit):
-  /// a warm-up on a normal connection lands well inside this, so the shell
-  /// opens populated at no visible cost. Past the cap we show the app anyway —
-  /// a slow network must never turn into a stuck splash, and the work already
-  /// in flight carries on and still lands in the caches, so the screens fill
-  /// in behind their skeletons a moment later.
-  static const Duration splashBudget = Duration(milliseconds: 1500);
+  /// a quick budget allows local caches and fast network fetches to land before
+  /// transition, while ensuring a slower connection never holds the user stuck
+  /// on the splash screen. Any work still in flight continues in the background
+  /// and hydrates the screens seamlessly as soon as it arrives.
+  static const Duration splashBudget = Duration(milliseconds: 400);
 
   Future<void>? _inFlight;
   bool _done = false;

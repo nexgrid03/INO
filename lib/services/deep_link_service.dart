@@ -49,7 +49,9 @@ class DeepLinkService {
   /// Never throws - a failure just means "no initial deep link".
   Future<void> captureInitialLink() async {
     try {
-      final uri = await _appLinks.getInitialLink();
+      final uri = await _appLinks
+          .getInitialLink()
+          .timeout(const Duration(milliseconds: 1500));
       _initialLinkStr = uri?.toString();
       _initialViewOnceToken = parseViewOnceToken(uri);
       // A link is one or the other, never both.

@@ -204,7 +204,7 @@ class _SplashScreenState extends State<SplashScreen>
     final future = widget.checkOnline != null
         ? widget.checkOnline!()
         : ConnectivityService.instance
-            .checkOnline(timeout: const Duration(milliseconds: 2000));
+            .checkOnline(timeout: const Duration(milliseconds: 1500));
     return future.catchError((Object _) => false);
   }
 
@@ -474,7 +474,9 @@ class _SplashScreenState extends State<SplashScreen>
       return;
     }
 
-    final isOnline = await (_online ?? Future<bool>.value(true));
+    final isOnline = await (_online != null
+        ? _online!.timeout(const Duration(milliseconds: 1200), onTimeout: () => true)
+        : Future<bool>.value(true));
     if (!mounted) return;
 
     final profile = _profile;
