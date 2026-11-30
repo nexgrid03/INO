@@ -14,6 +14,7 @@ import 'document_detection_tracker.dart';
 import 'document_file_service.dart';
 import 'ios_vision_scanner_service.dart';
 import 'live_document_detector.dart';
+import 'native_document_edge_service.dart';
 
 /// Optional test/override signature for native still-image corner detection.
 typedef NativeStillDetector = Future<List<Offset>?> Function(
@@ -181,7 +182,8 @@ class ScanCaptureProcessor {
         );
         if (pts != null &&
             pts.length == 4 &&
-            DocumentDetectionTracker.isValidDocumentQuad(pts)) {
+            DocumentDetectionTracker.isValidDocumentQuad(pts) &&
+            (!_isAndroid || !NativeDocumentEdgeService.isBorderSurface(pts))) {
           return (
             corners: DocumentDetectionTracker.orderClockwise(pts),
             source: 'native_${sensitivity.name}',

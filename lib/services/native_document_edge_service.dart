@@ -263,6 +263,11 @@ class NativeDocumentEdgeService {
   static bool isBorderSurface(List<Offset> corners, {double margin = 0.025}) {
     if (corners.length != 4) return false;
     int borderSides = 0;
+    double minX = 1.0, maxX = 0.0;
+    for (final p in corners) {
+      if (p.dx < minX) minX = p.dx;
+      if (p.dx > maxX) maxX = p.dx;
+    }
     for (int i = 0; i < 4; i++) {
       final a = corners[i];
       final b = corners[(i + 1) % 4];
@@ -276,6 +281,9 @@ class NativeDocumentEdgeService {
     if (borderSides >= 3) return true;
     final area = DocumentDetectionTracker.polygonArea(corners);
     if (borderSides >= 2 && area > 0.86) return true;
+    // Full-width horizontal surface spanning left->right camera edges (e.g. a
+    // tabletop or wall above a document) without filling vertically.
+    if (minX <= 0.015 && maxX >= 0.985 && area < 0.88) return true;
     return false;
   }
 

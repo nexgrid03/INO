@@ -973,6 +973,57 @@ void main() {
         isTrue,
         reason: '3-border uncontained wall/table drop-off must be rejected',
       );
+      expect(
+        NativeDocumentEdgeService.isBorderSurface(const [
+          Offset(0.0, 0.04),
+          Offset(1.0, 0.12),
+          Offset(1.0, 0.70),
+          Offset(0.0, 0.70),
+        ]),
+        isTrue,
+        reason: 'Full-width tabletop spanning left->right camera edges must be rejected',
+      );
+    });
+
+    test('Notebook inside round white table surrounded by wood floor detects notebook, not white table', () {
+      const notebook = Rect.fromLTRB(0.16, 0.28, 0.86, 0.67);
+      final frame = _yuvFrame((x, y) {
+        final nx = x / _w;
+        final ny = y / _h;
+        // Round white table extending edge-to-edge horizontally (`x=0..1`), curved top & bottom.
+        final dx = nx - 0.5;
+        final dy = (ny - 0.43) * 1.15;
+        final onRoundTable = (dx * dx + dy * dy) <= (0.56 * 0.56);
+        if (!onRoundTable) {
+          // Warm wooden floor planks above & below the round white table.
+          return (x % 32 < 3) ? 115 : 148;
+        }
+        // Thin dark perimeter shadow around the notebook on the white table.
+        final nearRim = ((nx - notebook.left).abs() < 0.012 && ny >= notebook.top && ny <= notebook.bottom) ||
+            ((nx - notebook.right).abs() < 0.012 && ny >= notebook.top && ny <= notebook.bottom) ||
+            ((ny - notebook.top).abs() < 0.012 && nx >= notebook.left && nx <= notebook.right) ||
+            ((ny - notebook.bottom).abs() < 0.012 && nx >= notebook.left && nx <= notebook.right);
+        if (nearRim) return 140;
+        if (notebook.contains(Offset(nx, ny))) {
+          if (nx > 0.22 && nx < 0.80 && ny > 0.33 && ny < 0.62 && (y % 16 < 4)) {
+            return 85; // handwritten text & ruled lines
+          }
+          return 192; // shaded white notebook paper
+        }
+        return 206; // round white table surface
+      });
+
+      final signal = LiveDocumentDetector().analyze(frame);
+      expect(signal.corners, hasLength(4),
+          reason: 'Must detect inner notebook inside round white table, not the table itself');
+      final minX = signal.corners!.map((c) => c.dx).reduce(math.min);
+      final maxX = signal.corners!.map((c) => c.dx).reduce(math.max);
+      final minY = signal.corners!.map((c) => c.dy).reduce(math.min);
+      final maxY = signal.corners!.map((c) => c.dy).reduce(math.max);
+      expect(minX, greaterThan(0.08), reason: 'Left edge must match notebook, not x=0 table');
+      expect(maxX, lessThan(0.94), reason: 'Right edge must match notebook, not x=1 table');
+      expect(minY, closeTo(notebook.top, 0.10));
+      expect(maxY, closeTo(notebook.bottom, 0.10));
     });
 
     test('Handwritten notebook on bright white wall above + dark desk below detects notebook, not wall', () {

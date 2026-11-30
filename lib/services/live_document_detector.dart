@@ -515,15 +515,29 @@ class LiveDocumentDetector {
     }
 
     // Bounded Light-Paper vs Brighter White Wall/Table:
-    // Isolates slightly shaded white/off-white pages (e.g. 165..195) resting
-    // against a brighter white wall/table (e.g. 200..235) WITHOUT merging any
-    // dark desk edge at the bottom of the frame.
-    final int brightWall = ringStats.p85;
+    // Finds smooth bright surface level across calm regions (`_gradSmooth <= 6`,
+    // unaffected by noisy wooden floors/shoes on outer edges) and isolates
+    // slightly shaded white/off-white pages resting on a white/light table.
+    int smoothWhiteSum = 0;
+    int smoothWhiteCount = 0;
+    int smoothWhiteMax = 0;
+    for (int i = 0; i < _cellCount; i++) {
+      final v = _paperSmooth[i];
+      if (_gradSmooth[i] <= 6 && v >= 135 && v <= 252) {
+        smoothWhiteSum += v;
+        smoothWhiteCount++;
+        if (v > smoothWhiteMax) smoothWhiteMax = v;
+      }
+    }
+    final int calmWhiteAvg = smoothWhiteCount > 24
+        ? ((smoothWhiteSum ~/ smoothWhiteCount) + smoothWhiteMax) >> 1
+        : 0;
+    final int brightWall = math.max(ringStats.p85, calmWhiteAvg);
     final int pageGapFromWall = brightWall - smoothCoreStats.median;
-    if (brightWall >= 140 && pageGapFromWall >= 8 && borderMeanGrad < 6.0) {
-      final bandThresh = (pageGapFromWall * 0.42).round().clamp(6, 18);
+    if (brightWall >= 140 && pageGapFromWall >= 6) {
+      final bandThresh = (pageGapFromWall * 0.42).round().clamp(5, 18);
       final hiCut = brightWall - bandThresh;
-      final loCut = brightWall - 72;
+      final loCut = brightWall - 68;
       for (int i = 0; i < _cellCount; i++) {
         final v = _paperSmooth[i];
         _mask[i] = (v <= hiCut && v >= loCut && _gradSmooth[i] < 18) ? 1 : 0;
@@ -789,6 +803,108 @@ class LiveDocumentDetector {
       }
     }
 
+    // ---- Strategy 6 (Fallback): Nested white document inside white/round table ----
+    // When outer strategies fail or only find an invalid table (e.g. a round
+    // or edge-to-edge white table over a wooden floor), flood inward from the
+    // table's smooth outer rim and stop at the notebook's perimeter shadow.
+    if (candidates.isEmpty && coreStats.p85 >= 145) {
+      final int surfaceCut = (coreStats.p75 - ringStats.p15 >= 22)
+          ? _otsuThreshold(_paperSmooth).clamp(115, 200)
+          : 130;
+      int brightCount = 0;
+      for (int i = 0; i < _cellCount; i++) {
+        final isBright = _paperSmooth[i] >= surfaceCut ? 1 : 0;
+        _scratch[i] = isBright;
+        brightCount += isBright;
+      }
+      if (brightCount >= (_cellCount * 0.25).round()) {
+        // `_grayTmp`: 0 = traversable smooth table pixel, 1 = edge wall or
+        // outside dark floor, 2 = flooded/visited table pixel.
+        for (int i = 0; i < _cellCount; i++) {
+          final isEdgeWall =
+              _gradRaw[i] >= 7 || (_paperSmooth[i] - _samples[i]) >= 8;
+          _grayTmp[i] = (_scratch[i] == 0 || isEdgeWall) ? 1 : 0;
+        }
+        int head = 0;
+        int tail = 0;
+        void seedAt(int gx, int gy) {
+          if (gx < 0 || gx >= _grid || gy < 0 || gy >= _grid) return;
+          final idx = gy * _grid + gx;
+          if (_grayTmp[idx] != 0) return;
+          _grayTmp[idx] = 2;
+          _queue[tail++] = idx;
+        }
+
+        // Seed from bright smooth table cells along the viewport border AND
+        // 1..3 cells inward from the dark floor boundary (`_scratch == 0`).
+        for (int gx = 0; gx < _grid; gx++) {
+          seedAt(gx, 0);
+          seedAt(gx, _grid - 1);
+        }
+        for (int gy = 1; gy < _grid - 1; gy++) {
+          seedAt(0, gy);
+          seedAt(_grid - 1, gy);
+        }
+        for (int gy = 1; gy < _grid - 1; gy++) {
+          for (int gx = 1; gx < _grid - 1; gx++) {
+            final idx = gy * _grid + gx;
+            if (_scratch[idx] == 0 || _grayTmp[idx] != 0) continue;
+            bool nearOutside = false;
+            for (int r = 1; r <= 3 && !nearOutside; r++) {
+              if ((gy - r >= 0 && _scratch[(gy - r) * _grid + gx] == 0) ||
+                  (gy + r < _grid && _scratch[(gy + r) * _grid + gx] == 0) ||
+                  (gx - r >= 0 && _scratch[gy * _grid + (gx - r)] == 0) ||
+                  (gx + r < _grid && _scratch[gy * _grid + (gx + r)] == 0)) {
+                nearOutside = true;
+              }
+            }
+            if (nearOutside) {
+              seedAt(gx, gy);
+            }
+          }
+        }
+
+        while (head < tail) {
+          final i = _queue[head++];
+          final gx = i % _grid;
+          final gy = i ~/ _grid;
+          if (gx > 0 && _grayTmp[i - 1] == 0) {
+            _grayTmp[i - 1] = 2;
+            _queue[tail++] = i - 1;
+          }
+          if (gx < _grid - 1 && _grayTmp[i + 1] == 0) {
+            _grayTmp[i + 1] = 2;
+            _queue[tail++] = i + 1;
+          }
+          if (gy > 0 && _grayTmp[i - _grid] == 0) {
+            _grayTmp[i - _grid] = 2;
+            _queue[tail++] = i - _grid;
+          }
+          if (gy < _grid - 1 && _grayTmp[i + _grid] == 0) {
+            _grayTmp[i + _grid] = 2;
+            _queue[tail++] = i + _grid;
+          }
+        }
+
+        // Everything inside `brightSurface` (plus enclosed handwriting/shadows)
+        // that was NOT flooded from the empty table rim (`_grayTmp != 2`)
+        // becomes a solid `1` document mask!
+        for (int i = 0; i < _cellCount; i++) {
+          _mask[i] = (_scratch[i] == 1 && _grayTmp[i] != 2) ? 1 : 0;
+        }
+        _collectBlobs(
+          candidates: candidates,
+          sourceGrid: _samples,
+          gradGrid: _gradRaw,
+          rx: rx,
+          ry: ry,
+          rw: rw,
+          rh: rh,
+          maxComponents: 2,
+        );
+      }
+    }
+
     if (candidates.isEmpty) return null;
 
     // Pick highest-scoring verified document candidate (with mild temporal
@@ -813,6 +929,49 @@ class LiveDocumentDetector {
         best = c;
       }
     }
+
+    // If the highest-scoring candidate touches the camera viewport borders
+    // (e.g. a clipped white table or desk edge extending off-screen) AND a
+    // clean unclipped document sits inside it, prefer the nested inner document.
+    if (best != null && candidates.length > 1) {
+      final outer = best;
+      final outerEdgesClipped = (outer.bounds.left <= 0.025 ? 1 : 0) +
+          (outer.bounds.right >= 0.975 ? 1 : 0) +
+          (outer.bounds.top <= 0.025 ? 1 : 0) +
+          (outer.bounds.bottom >= 0.975 ? 1 : 0);
+      final outerArea =
+          DocumentDetectionTracker.polygonArea(outer.corners);
+      if (outerEdgesClipped >= 1 && outerArea > 0.48) {
+        _DocumentShape? bestNested;
+        for (final cand in candidates) {
+          if (identical(cand, outer)) continue;
+          final b = cand.bounds;
+          final unclipped = b.left >= 0.035 &&
+              b.right <= 0.965 &&
+              b.top >= 0.035 &&
+              b.bottom <= 0.965;
+          if (!unclipped) continue;
+          final containedSides =
+              (b.left >= outer.bounds.left + 0.04 ? 1 : 0) +
+                  (b.right <= outer.bounds.right - 0.04 ? 1 : 0) +
+                  (b.top >= outer.bounds.top + 0.04 ? 1 : 0) +
+                  (b.bottom <= outer.bounds.bottom - 0.04 ? 1 : 0);
+          final innerArea =
+              DocumentDetectionTracker.polygonArea(cand.corners);
+          if (containedSides >= 3 &&
+              innerArea >= 0.14 &&
+              cand.confidence >= 0.45) {
+            if (bestNested == null || cand.score > bestNested.score) {
+              bestNested = cand;
+            }
+          }
+        }
+        if (bestNested != null) {
+          return bestNested;
+        }
+      }
+    }
+
     return best;
   }
 
@@ -935,6 +1094,17 @@ class LiveDocumentDetector {
     // tilted, and gently curved-binding rectangular pages (>= 0.78).
     final double quadFit = (rawQuadArea / hullArea).clamp(0.0, 1.0);
     if (quadFit < 0.78) return null;
+
+    // Reject full-width horizontal surfaces (tabletop/wall extending across both
+    // left and right camera edges without filling vertically as a full close-up).
+    double minX = 1.0, maxX = 0.0;
+    for (final p in orderedRaw) {
+      if (p.dx < minX) minX = p.dx;
+      if (p.dx > maxX) maxX = p.dx;
+    }
+    if (minX <= 0.015 && maxX >= 0.985 && rawQuadArea < 0.88) {
+      return null;
+    }
 
     // Tiny outward pad so border hugs the real paper edge without cutting text.
     final cx = orderedRaw.map((p) => p.dx).reduce((a, b) => a + b) / 4.0;
