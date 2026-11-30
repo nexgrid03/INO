@@ -100,7 +100,10 @@ class _ScanReviewScreenState extends State<ScanReviewScreen> {
     _pages = (widget.pages != null && widget.pages!.isNotEmpty)
         ? List<String>.from(widget.pages!)
         : [if (widget.imagePath != null) widget.imagePath!];
-    _workingPath = widget.imagePath ?? (_pages.isNotEmpty ? _pages.first : null);
+    // Prefer the page image path over widget.imagePath, because single-page
+    // scans committed from ScannerScreen pass the assembled PDF as imagePath
+    // while pages[0] holds the actual captured image.
+    _workingPath = _pages.isNotEmpty ? _pages.first : null;
   }
 
   @override
@@ -112,7 +115,7 @@ class _ScanReviewScreenState extends State<ScanReviewScreen> {
           : [if (widget.imagePath != null) widget.imagePath!];
       setState(() {
         _pages = newPages;
-        _workingPath = widget.imagePath ?? (_pages.isNotEmpty ? _pages.first : null);
+        _workingPath = _pages.isNotEmpty ? _pages.first : null;
         if (_pages.isNotEmpty) {
           _previewIndex = _pages.length - 1;
         }
