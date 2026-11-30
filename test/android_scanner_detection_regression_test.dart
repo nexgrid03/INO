@@ -925,17 +925,16 @@ void main() {
     });
   });
 
-  group('5. Manual-only shutter enforcement & Android/iOS isolation', () {
-    test('ScannerScreen source has zero automatic shutter triggers and zero Auto/Manual toggle', () {
+  group('5. Auto/Manual toggle, duplicate latch & Android/iOS isolation', () {
+    test('ScannerScreen restores Auto capture / Manual toggle with duplicate-capture latch', () {
       final source =
           File('lib/screens/scan/scanner_screen.dart').readAsStringSync();
-      // Only button wiring should reference _capturePressed; never called by detection.
-      final calls = RegExp(r'_capturePressed\s*\(').allMatches(source).length;
-      // Declaration `Future<void> _capturePressed()` itself is the only `(` match.
-      expect(calls, 1,
-          reason: '_capturePressed must only be triggered manually via ScanControls.onCapture');
-      expect(source.contains('shouldAutoCapture'), isFalse);
-      expect(source.contains('Auto capture'), isFalse);
+      expect(source.contains('class _AutoManualToggle'), isTrue);
+      expect(source.contains("label: 'Auto capture'"), isTrue);
+      expect(source.contains("label: 'Manual'"), isTrue);
+      expect(source.contains('_isAutoMode'), isTrue);
+      expect(source.contains('_autoCaptureLatched'), isTrue);
+      expect(source.contains('_capturePressed(isAutoTrigger: true)'), isTrue);
       expect(source.contains('DocumentDetectionTracker'), isTrue);
     });
 

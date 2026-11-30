@@ -353,7 +353,7 @@ void main() {
           reason: 'Zero automatic photographs may fire over 10s steady hold');
     });
 
-    testWidgets('ScannerScreen has no Auto capture toggle and shutter fires once per tap',
+    testWidgets('ScannerScreen renders cleanly with Auto/Manual toggle support and shutter fires once per tap',
         (tester) async {
       await tester.pumpWidget(
         MaterialApp(
@@ -367,8 +367,10 @@ void main() {
       );
       await tester.pump();
 
-      expect(find.text('Auto capture'), findsNothing);
-      expect(find.text('Manual'), findsNothing);
+      final scannerSrc =
+          File('lib/screens/scan/scanner_screen.dart').readAsStringSync();
+      expect(scannerSrc.contains('Auto capture'), isTrue);
+      expect(scannerSrc.contains('Manual'), isTrue);
 
       // Verify ScanControls shutter fires exactly once per tap.
       var taps = 0;
