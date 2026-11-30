@@ -1014,6 +1014,95 @@ void main() {
       }
     });
 
+    test('Printed book on pure white background with thin contact shadow and soft top edge detects cleanly', () {
+      const doc = Rect.fromLTRB(0.18, 0.14, 0.82, 0.86);
+      final frame = _yuvFrame((x, y) {
+        final nx = x / _w;
+        final ny = y / _h;
+        // White table (228) & white book paper (228) — identical base brightness.
+        final onLeftShadow =
+            (nx - doc.left).abs() < 0.011 && ny >= doc.top && ny <= doc.bottom;
+        final onRightShadow =
+            (nx - doc.right).abs() < 0.011 && ny >= doc.top && ny <= doc.bottom;
+        final onBottomShadow =
+            (ny - doc.bottom).abs() < 0.012 && nx >= doc.left && nx <= doc.right;
+        // Soft overhead-lit top edge (only faint 10-luma shadow instead of strong shadow).
+        final onTopEdge =
+            (ny - doc.top).abs() < 0.010 && nx >= doc.left && nx <= doc.right;
+        if (onLeftShadow || onRightShadow || onBottomShadow) return 188;
+        if (onTopEdge) return 216;
+        if (doc.contains(Offset(nx, ny))) {
+          // Dense printed paragraphs inside the book.
+          if (nx > 0.25 && nx < 0.75 && ny > 0.22 && ny < 0.78 && (y % 14 < 5)) {
+            return 65;
+          }
+          return 228;
+        }
+        return 228;
+      });
+
+      final signal = LiveDocumentDetector().analyze(frame);
+      expect(signal.corners, hasLength(4),
+          reason: 'Printed book on pure white desk must detect via border shadow despite dense text');
+      for (final truth in [
+        doc.topLeft,
+        doc.topRight,
+        doc.bottomRight,
+        doc.bottomLeft,
+      ]) {
+        expect(_nearestCornerDist(truth, signal.corners!), lessThan(0.12));
+      }
+    });
+
+    test('Paper on pale off-white / light pastel cream background detects via 3D YUV distance', () {
+      const doc = Rect.fromLTRB(0.20, 0.16, 0.80, 0.84);
+      final yBytes = Uint8List(_w * _h);
+      final cw = _w ~/ 2;
+      final ch = _h ~/ 2;
+      final uBytes = Uint8List(cw * ch);
+      final vBytes = Uint8List(cw * ch);
+      for (int y = 0; y < _h; y++) {
+        for (int x = 0; x < _w; x++) {
+          final p = Offset(x / _w, y / _h);
+          // Very small luma difference (224 paper vs 217 pale cream table).
+          yBytes[y * _w + x] = doc.contains(p) ? 224 : 217;
+        }
+      }
+      for (int cy = 0; cy < ch; cy++) {
+        for (int cx = 0; cx < cw; cx++) {
+          final p = Offset((cx * 2) / _w, (cy * 2) / _h);
+          final inside = doc.contains(p);
+          // Neutral white paper (128, 128) on subtle pale cream surface (120, 136).
+          uBytes[cy * cw + cx] = inside ? 128 : 120;
+          vBytes[cy * cw + cx] = inside ? 128 : 136;
+        }
+      }
+      final frame = CameraImage.fromPlatformInterface(
+        CameraImageData(
+          format: const CameraImageFormat(ImageFormatGroup.yuv420, raw: 35),
+          width: _w,
+          height: _h,
+          planes: [
+            CameraImagePlane(bytes: yBytes, bytesPerRow: _w, bytesPerPixel: 1),
+            CameraImagePlane(bytes: uBytes, bytesPerRow: cw, bytesPerPixel: 1),
+            CameraImagePlane(bytes: vBytes, bytesPerRow: cw, bytesPerPixel: 1),
+          ],
+        ),
+      );
+
+      final signal = LiveDocumentDetector().analyze(frame);
+      expect(signal.corners, hasLength(4),
+          reason: 'Paper on subtle light-colored desk must detect via 3D YUV distance');
+      for (final truth in [
+        doc.topLeft,
+        doc.topRight,
+        doc.bottomRight,
+        doc.bottomLeft,
+      ]) {
+        expect(_nearestCornerDist(truth, signal.corners!), lessThan(0.10));
+      }
+    });
+
     test('Noisy textured background without a document is rejected', () {
       // High-frequency wood-grain / speckle background with no paper quad.
       final noisy = _yuvFrame((x, y) {

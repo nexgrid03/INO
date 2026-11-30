@@ -46,7 +46,7 @@ class DocumentSignal {
 /// aspect ratio, frame-border rejection (walls/desks), and real boundary edge
 /// support so non-document clutter (tables, clothing, shadows) is rejected.
 class LiveDocumentDetector {
-  static const int _grid = 64;
+  static const int _grid = 80;
   static const int _cellCount = _grid * _grid;
 
   static const double _regionStart = 0.01;
@@ -79,6 +79,12 @@ class LiveDocumentDetector {
   final Int32List _chroma = Int32List(_cellCount);
   final Int32List _chromaSmooth = Int32List(_cellCount);
   final Int32List _gradChroma = Int32List(_cellCount);
+  final Int32List _uGrid = Int32List(_cellCount);
+  final Int32List _vGrid = Int32List(_cellCount);
+  final Int32List _uSmooth = Int32List(_cellCount);
+  final Int32List _vSmooth = Int32List(_cellCount);
+  final Int32List _bgDist = Int32List(_cellCount);
+  final Int32List _gradBgDist = Int32List(_cellCount);
   bool _hasChroma = false;
   final Int32List _integral = Int32List((_grid + 1) * (_grid + 1));
   final Uint8List _mask = Uint8List(_cellCount);
@@ -184,18 +190,26 @@ class LiveDocumentDetector {
               uIdx < uBytes.length &&
               vIdx >= 0 &&
               vIdx < vBytes.length) {
-            final int c = (uBytes[uIdx] - 128).abs() + (vBytes[vIdx] - 128).abs();
+            final int uVal = uBytes[uIdx];
+            final int vVal = vBytes[vIdx];
+            _uGrid[cellIdx] = uVal;
+            _vGrid[cellIdx] = vVal;
+            final int c = (uVal - 128).abs() + (vVal - 128).abs();
             chroma[cellIdx] = c;
             if (c > maxChromaSeen) maxChromaSeen = c;
           } else {
+            _uGrid[cellIdx] = 128;
+            _vGrid[cellIdx] = 128;
             chroma[cellIdx] = 0;
           }
         } else {
+          _uGrid[cellIdx] = 128;
+          _vGrid[cellIdx] = 128;
           chroma[cellIdx] = 0;
         }
       }
     }
-    _hasChroma = hasUvPlanes && maxChromaSeen >= 8;
+    _hasChroma = hasUvPlanes && maxChromaSeen >= 4;
 
     return _analyzeSampledGrid(
       rx: x0 / w,
@@ -240,13 +254,18 @@ class LiveDocumentDetector {
         final g = (p1.g + p2.g + p3.g + p4.g).toInt() >> 2;
         final b = (p1.b + p2.b + p3.b + p4.b).toInt() >> 2;
         final cellIdx = gy * _grid + gx;
-        samples[cellIdx] = (r * 77 + g * 150 + b * 29) >> 8;
+        final int luma = (r * 77 + g * 150 + b * 29) >> 8;
+        samples[cellIdx] = luma;
+        final int uApprox = (128 + ((b - luma) >> 1)).clamp(0, 255);
+        final int vApprox = (128 + ((r - luma) >> 1)).clamp(0, 255);
+        _uGrid[cellIdx] = uApprox;
+        _vGrid[cellIdx] = vApprox;
         final c = (r - g).abs() + (g - b).abs();
         chroma[cellIdx] = c;
         if (c > maxChromaSeen) maxChromaSeen = c;
       }
     }
-    _hasChroma = maxChromaSeen >= 8;
+    _hasChroma = maxChromaSeen >= 4;
 
     return _analyzeSampledGrid(
       rx: x0 / w,
@@ -323,6 +342,8 @@ class LiveDocumentDetector {
     if (_hasChroma) {
       _boxBlur3x3(_chroma, _chromaSmooth);
       _sobelMagnitude(_chromaSmooth, _gradChroma);
+      _boxBlur3x3(_uGrid, _uSmooth);
+      _boxBlur3x3(_vGrid, _vSmooth);
     }
 
     // 3) Run multi-strategy candidate generation and pick the best verified quad.
@@ -427,13 +448,27 @@ class LiveDocumentDetector {
       gradSum += _gradPaper[i];
     }
     final meanGrad = gradSum / _cellCount;
+
+    // Border gradient level tells us if the surrounding surface is calm
+    // (white/light desk) vs noisy texture, independent of dense book text inside.
+    final borderGradStats = _outerRingStats(_gradSmooth);
+    final double borderMeanGrad = borderGradStats.median.toDouble();
+
     bool hasChromaContrast = false;
     if (_hasChroma) {
       final cRing = _outerRingStats(_chromaSmooth);
       final cCore = _interiorStats(_chromaSmooth);
-      hasChromaContrast = cRing.median >= 12 && (cRing.median - cCore.p25) >= 10;
+      hasChromaContrast = cRing.median >= 8 && (cRing.median - cCore.p25) >= 6;
     }
-    if (dynamicRange < 8 && meanGrad < 3.0 && !hasChromaContrast) {
+    var smoothGradSum = 0;
+    for (int i = 0; i < _cellCount; i++) {
+      smoothGradSum += _gradSmooth[i];
+    }
+    final double meanSmoothGrad = smoothGradSum / _cellCount;
+    if (dynamicRange < 6 &&
+        meanGrad < 2.5 &&
+        meanSmoothGrad < 2.5 &&
+        !hasChromaContrast) {
       return null;
     }
 
@@ -526,7 +561,7 @@ class LiveDocumentDetector {
     // Integral-image wide box average removes uneven directional lighting and
     // diagonal shadows across the page while remaining zero on smooth ramps.
     _buildIntegral(_paperSmooth, _integral);
-    const int radius = 22;
+    const int radius = 27;
     final double normCut = (brightRingDelta >= 14) ? 8.0 : 6.0;
     for (int gy = 0; gy < _grid; gy++) {
       final y1 = (gy - radius).clamp(0, _grid);
@@ -556,19 +591,21 @@ class LiveDocumentDetector {
     );
 
     // ---- Strategy 3: Edge-enclosed region (white paper on white/light desk) ----
-    // When paper and desk have nearly identical brightness (<15 luma diff), a
-    // thin border shadow/bevel forms a closed gradient loop around the sheet.
-    final edgeThresh = math.max(7, (meanGrad * 1.35).round()).clamp(7, 26);
+    // Uses _gradSmooth (before _grayClose3x3 erases thin white-on-white
+    // contact shadows) and bases threshold on the calm border gradient rather
+    // than interior book print so paper edges stay intact.
+    final edgeThresh = math.max(5, (borderMeanGrad * 1.45).round()).clamp(5, 11);
     for (int i = 0; i < _cellCount; i++) {
-      _mask[i] = _gradPaper[i] >= edgeThresh ? 1 : 0;
+      final g = math.max(_gradSmooth[i], _gradPaper[i]);
+      _mask[i] = g >= edgeThresh ? 1 : 0;
     }
     _dilate(_mask, _scratch);
     _erode(_scratch, _mask);
     _fillEnclosedInterior(_mask);
     _collectBlobs(
       candidates: candidates,
-      sourceGrid: _paperSmooth,
-      gradGrid: _gradPaper,
+      sourceGrid: _smooth,
+      gradGrid: _gradSmooth,
       rx: rx,
       ry: ry,
       rw: rw,
@@ -577,15 +614,40 @@ class LiveDocumentDetector {
       closeMask: false,
     );
 
+    // Pass 3B: On calm white/light surfaces (low border gradient), bridge up to
+    // 2-cell glare/lighting breaks along white-on-white corners before flood-fill.
+    if (borderMeanGrad < 4.5) {
+      for (int i = 0; i < _cellCount; i++) {
+        final g = math.max(_gradSmooth[i], _gradPaper[i]);
+        _mask[i] = g >= edgeThresh ? 1 : 0;
+      }
+      _dilate(_mask, _scratch);
+      _dilate(_scratch, _mask);
+      _erode(_mask, _scratch);
+      _erode(_scratch, _mask);
+      _fillEnclosedInterior(_mask);
+      _collectBlobs(
+        candidates: candidates,
+        sourceGrid: _smooth,
+        gradGrid: _gradSmooth,
+        rx: rx,
+        ry: ry,
+        rw: rw,
+        rh: rh,
+        maxComponents: 2,
+        closeMask: false,
+      );
+    }
+
     // ---- Strategy 4: Chroma-neutral paper vs colored/wood/fabric surface ----
-    // When a light/white document rests on a warm wood, beige, green, or
-    // patterned colored background with similar luminance, chroma separates them.
+    // When a light/white document rests on a warm wood, beige, cream, or
+    // pastel colored background with similar luminance, chroma separates them.
     if (_hasChroma) {
       final chromaRing = _outerRingStats(_chromaSmooth);
       final chromaCore = _interiorStats(_chromaSmooth);
       final chromaDelta = chromaRing.median - chromaCore.p25;
-      if (chromaRing.median >= 12 && chromaDelta >= 10) {
-        final cThresh = (chromaDelta * 0.42).round().clamp(6, 28);
+      if (chromaRing.median >= 8 && chromaDelta >= 7) {
+        final cThresh = (chromaDelta * 0.42).round().clamp(5, 28);
         final bgChroma = chromaRing.median;
         for (int i = 0; i < _cellCount; i++) {
           _mask[i] = (bgChroma - _chromaSmooth[i]) >= cThresh ? 1 : 0;
@@ -594,6 +656,82 @@ class LiveDocumentDetector {
           candidates: candidates,
           sourceGrid: _chromaSmooth,
           gradGrid: _gradChroma,
+          rx: rx,
+          ry: ry,
+          rw: rw,
+          rh: rh,
+          maxComponents: 2,
+        );
+      }
+    }
+
+    // ---- Strategy 5: Corner-median 3D YUV background distance ----
+    // Ideal for printed books, notebooks, and light papers on white, cream,
+    // pale grey, or pastel desks: ink/pages both diverge from corner desk tone,
+    // merging the whole book (ink + paper + cover) into one solid foreground quad.
+    if (borderMeanGrad < 5.5) {
+      int patchMean(Int32List grid, int xStart, int yStart) {
+        int sum = 0;
+        int n = 0;
+        for (int y = yStart; y < yStart + 5; y++) {
+          for (int x = xStart; x < xStart + 5; x++) {
+            sum += grid[y * _grid + x];
+            n++;
+          }
+        }
+        return n > 0 ? sum ~/ n : 0;
+      }
+
+      int median4(int a, int b, int c, int d) {
+        final list = [a, b, c, d]..sort();
+        return (list[1] + list[2]) >> 1;
+      }
+
+      const c0 = 2;
+      final c1 = _grid - 7;
+      final bgY = median4(
+        patchMean(_smooth, c0, c0),
+        patchMean(_smooth, c1, c0),
+        patchMean(_smooth, c0, c1),
+        patchMean(_smooth, c1, c1),
+      );
+      final bgU = _hasChroma
+          ? median4(
+              patchMean(_uSmooth, c0, c0),
+              patchMean(_uSmooth, c1, c0),
+              patchMean(_uSmooth, c0, c1),
+              patchMean(_uSmooth, c1, c1),
+            )
+          : 128;
+      final bgV = _hasChroma
+          ? median4(
+              patchMean(_vSmooth, c0, c0),
+              patchMean(_vSmooth, c1, c0),
+              patchMean(_vSmooth, c0, c1),
+              patchMean(_vSmooth, c1, c1),
+            )
+          : 128;
+
+      for (int i = 0; i < _cellCount; i++) {
+        final dy = (_smooth[i] - bgY).abs();
+        final duv = _hasChroma
+            ? (((_uSmooth[i] - bgU).abs() + (_vSmooth[i] - bgV).abs()) * 3) >> 1
+            : 0;
+        _bgDist[i] = (dy + duv).clamp(0, 255);
+      }
+      final distCore = _interiorStats(_bgDist);
+      final distRing = _outerRingStats(_bgDist);
+      if (distCore.p75 - distRing.p25 >= 10) {
+        _sobelMagnitude(_bgDist, _gradBgDist);
+        final dThresh =
+            ((distCore.p75 + distRing.p25) * 0.45).round().clamp(9, 34);
+        for (int i = 0; i < _cellCount; i++) {
+          _mask[i] = _bgDist[i] >= dThresh ? 1 : 0;
+        }
+        _collectBlobs(
+          candidates: candidates,
+          sourceGrid: _bgDist,
+          gradGrid: _gradBgDist,
           rx: rx,
           ry: ry,
           rw: rw,
@@ -788,8 +926,16 @@ class LiveDocumentDetector {
     final visibleSides = 4 - edgeCheck.borderSides;
     if (visibleSides <= 0) return null;
     final minSupported = visibleSides >= 3 ? 3 : visibleSides;
-    if (edgeCheck.supportedSides < minSupported) return null;
-    if (edgeCheck.meanStrength < 6.0) return null;
+    final bool strongRectOverride = visibleSides >= 3 &&
+        edgeCheck.supportedSides >= visibleSides - 1 &&
+        edgeCheck.softSupportedSides >= visibleSides &&
+        quadFit >= 0.84 &&
+        solidity >= 0.84 &&
+        edgeCheck.meanStrength >= 5.5;
+    if (edgeCheck.supportedSides < minSupported && !strongRectOverride) {
+      return null;
+    }
+    if (edgeCheck.meanStrength < 5.5) return null;
 
     // 4) Candidate ranking score + calibrated confidence.
     final double quadArea = DocumentDetectionTracker.polygonArea(paddedQuad);
@@ -854,6 +1000,7 @@ class LiveDocumentDetector {
 
     int borderSides = 0;
     int supportedSides = 0;
+    int softSupportedSides = 0;
     double visibleStrengthSum = 0.0;
     int visibleCount = 0;
 
@@ -894,6 +1041,7 @@ class LiveDocumentDetector {
       const int samplesPerEdge = 10;
       double strengthSum = 0.0;
       int strongSamples = 0;
+      int softSamples = 0;
       for (int s = 1; s <= samplesPerEdge; s++) {
         final t = s / (samplesPerEdge + 1);
         final px = a.dx + edgeVec.dx * t;
@@ -912,6 +1060,7 @@ class LiveDocumentDetector {
         final strength = math.max(normalContrast, peakGrad).toDouble();
         strengthSum += strength;
         if (strength >= 8.0) strongSamples++;
+        if (strength >= 4.0) softSamples++;
       }
 
       final meanEdge = strengthSum / samplesPerEdge;
@@ -919,11 +1068,15 @@ class LiveDocumentDetector {
       if (meanEdge >= 8.0 && strongSamples >= 5) {
         supportedSides++;
       }
+      if (meanEdge >= 4.0 && softSamples >= 3) {
+        softSupportedSides++;
+      }
     }
 
     return _EdgeSupport(
       borderSides: borderSides,
       supportedSides: supportedSides,
+      softSupportedSides: softSupportedSides,
       meanStrength: visibleCount > 0 ? visibleStrengthSum / visibleCount : 0.0,
     );
   }
@@ -1413,11 +1566,13 @@ class _EdgeSupport {
   const _EdgeSupport({
     required this.borderSides,
     required this.supportedSides,
+    required this.softSupportedSides,
     required this.meanStrength,
   });
 
   final int borderSides;
   final int supportedSides;
+  final int softSupportedSides;
   final double meanStrength;
 }
 
