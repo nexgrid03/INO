@@ -353,8 +353,8 @@ class LiveDocumentDetector {
     // ---- Strategy 1A: Outer-ring adaptive contrast silhouette ----
     // Handles framed bright-on-dark, dark-on-light, and white-on-light pages.
     final brightRingDelta = coreStats.p75 - ringStats.median;
-    if (brightRingDelta >= 9) {
-      final thresh = (brightRingDelta * 0.42).round().clamp(8, 24);
+    if (brightRingDelta >= 5) {
+      final thresh = (brightRingDelta * 0.40).round().clamp(4, 24);
       final bg = ringStats.median;
       for (int i = 0; i < _cellCount; i++) {
         _mask[i] = (_paperSmooth[i] - bg) >= thresh ? 1 : 0;
@@ -440,6 +440,7 @@ class LiveDocumentDetector {
     // diagonal shadows across the page while remaining zero on smooth ramps.
     _buildIntegral(_paperSmooth, _integral);
     const int radius = 22;
+    final double normCut = (brightRingDelta >= 14) ? 8.0 : 4.5;
     for (int gy = 0; gy < _grid; gy++) {
       final y1 = (gy - radius).clamp(0, _grid);
       final y2 = (gy + radius + 1).clamp(0, _grid);
@@ -453,7 +454,7 @@ class LiveDocumentDetector {
             _integral[y1 * (_grid + 1) + x1];
         final localMean = sum / area;
         _mask[gy * _grid + gx] =
-            (_paperSmooth[gy * _grid + gx] - localMean) >= 8.0 ? 1 : 0;
+            (_paperSmooth[gy * _grid + gx] - localMean) >= normCut ? 1 : 0;
       }
     }
     _collectBlobs(
@@ -470,11 +471,13 @@ class LiveDocumentDetector {
     // ---- Strategy 3: Edge-enclosed region (white paper on white/light desk) ----
     // When paper and desk have nearly identical brightness (<15 luma diff), a
     // thin border shadow/bevel forms a closed gradient loop around the sheet.
-    final edgeThresh = math.max(8, (meanGrad * 1.65).round()).clamp(8, 28);
+    final edgeThresh = math.max(5, (meanGrad * 0.85).round()).clamp(5, 18);
     for (int i = 0; i < _cellCount; i++) {
       _mask[i] = _gradPaper[i] >= edgeThresh ? 1 : 0;
     }
     _dilate(_mask, _scratch);
+    _dilate(_scratch, _mask);
+    _erode(_mask, _scratch);
     _erode(_scratch, _mask);
     _fillEnclosedInterior(_mask);
     _collectBlobs(
@@ -675,7 +678,7 @@ class LiveDocumentDetector {
     if (visibleSides <= 0) return null;
     final minSupported = visibleSides >= 3 ? 3 : visibleSides;
     if (edgeCheck.supportedSides < minSupported) return null;
-    if (edgeCheck.meanStrength < 8.0) return null;
+    if (edgeCheck.meanStrength < 5.0) return null;
 
     // 4) Candidate ranking score + calibrated confidence.
     final double quadArea = DocumentDetectionTracker.polygonArea(paddedQuad);
@@ -701,16 +704,26 @@ class LiveDocumentDetector {
         Offset(cx - 0.5, cy - 0.5).distance;
     final double centerScore = (1.0 - centerDist * 1.1).clamp(0.45, 1.0);
 
-    final double score = 0.28 * shapeScore +
-        0.30 * edgeScore +
+    final double score = 0.30 * shapeScore +
+        0.28 * edgeScore +
         0.16 * contrastScore +
         0.16 * areaScore +
         0.10 * centerScore;
 
-    final double confidence =
-        math.max(score, (0.55 * edgeScore + 0.45 * contrastScore)).clamp(0.0, 1.0);
+    // For clean rectangular pages with high solidity & quad fit, ensure geometry
+    // gives sufficient confidence even on subtle white-on-white contrast.
+    final double geomConfidence = (solidity >= 0.80 && quadFit >= 0.80)
+        ? (0.42 * shapeScore + 0.35 * edgeScore + 0.23 * contrastScore)
+        : 0.0;
+    final double confidence = math.max(
+      score,
+      math.max(
+        0.55 * edgeScore + 0.45 * contrastScore,
+        geomConfidence,
+      ),
+    ).clamp(0.0, 1.0);
 
-    if (confidence < 0.36) return null;
+    if (confidence < 0.35) return null;
 
     final bounds = Rect.fromLTRB(l, t, r, b);
     return _DocumentShape(bounds, paddedQuad, confidence, score);

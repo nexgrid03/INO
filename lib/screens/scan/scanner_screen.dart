@@ -107,7 +107,9 @@ class _ScannerScreenState extends State<ScannerScreen>
   // Both feed DocumentFrameReading into the single shared DocumentDetectionTracker.
   final LiveDocumentDetector _localDetector = LiveDocumentDetector();
   final NativeDocumentEdgeService _nativeEdges = NativeDocumentEdgeService();
-  final DocumentDetectionTracker _tracker = DocumentDetectionTracker();
+  final DocumentDetectionTracker _tracker = DocumentDetectionTracker(
+    maxMissedFrames: 5,
+  );
   bool _iosVisionActive = false;
   bool _lastBlurry = false;
   bool _lastPoorLighting = false;
@@ -457,6 +459,13 @@ class _ScannerScreenState extends State<ScannerScreen>
     _lastNativeEventAt = DateTime.now();
     _updateAnalysisSize(reading.frameSize);
 
+    // If tracker is currently stably locked on localFallback, do not let
+    // asynchronous native OpenCV events cause ping-pong revalidation jitter.
+    if (_tracker.activeCorners != null &&
+        _tracker.activeSource == DocumentDetectionSource.localFallback) {
+      return;
+    }
+
     if (reading.isDetected) {
       _nativeEmptyStreak = 0;
       _localDetector.reset();
@@ -619,43 +628,23 @@ class _ScannerScreenState extends State<ScannerScreen>
     );
     _updateAnalysisSize(uprightSize);
 
-    if (_useNativeEdges && !_nativeEdges.shouldFallback) {
-      final now = DateTime.now();
-      final lastActivity = _lastNativeEventAt ?? _detectionStartedAt ?? now;
-      final nativeSilent =
-          now.difference(lastActivity) >= _kNativeSilenceRecovery;
-      final inRecovery =
-          _nativeEmptyStreak >= _kNativeEmptyBeforeRecovery || nativeSilent;
-
-      if (!inRecovery) {
-        // Primary native OpenCV path — do not run Dart fallback on every frame.
-        _nativeEdges.pushFrame(
-          image,
-          sensorOrientation: sensorOrientation,
-          deviceOrientation: devOrientation,
-          isFrontCamera: isFrontCamera,
-        );
-        return;
-      }
-
-      // While local recovery is active, probe native OpenCV at a low cadence so
-      // it can cleanly reclaim (with full tracker revalidation) when ready.
-      if (_lastNativeProbeAt == null ||
-          now.difference(_lastNativeProbeAt!) >= _kNativeRecoveryProbeInterval) {
-        _lastNativeProbeAt = now;
-        _nativeEdges.pushFrame(
-          image,
-          sensorOrientation: sensorOrientation,
-          deviceOrientation: devOrientation,
-          isFrontCamera: isFrontCamera,
-        );
-      }
+    // If tracker is actively locked on native OpenCV, keep letting native OpenCV own tracking:
+    final lockedOnNative = _tracker.activeCorners != null &&
+        _tracker.activeSource == DocumentDetectionSource.androidNativeOpenCv;
+    if (lockedOnNative && _useNativeEdges && !_nativeEdges.shouldFallback) {
+      _nativeEdges.pushFrame(
+        image,
+        sensorOrientation: sensorOrientation,
+        deviceOrientation: devOrientation,
+        isFrontCamera: isFrontCamera,
+      );
+      return;
     }
 
-    // Local fallback detector (when native OpenCV is unavailable or empty).
+    // Run local detector with comprehensive multi-strategy edge, contrast, and
+    // illumination analysis (handles white paper on white background & difficult scenes):
     final signal = _localDetector.analyze(image);
     final rawCorners = signal.corners;
-    final DocumentFrameReading reading;
     if (rawCorners != null && rawCorners.length == 4) {
       final uprightCorners = [
         for (final c in rawCorners)
@@ -665,21 +654,41 @@ class _ScannerScreenState extends State<ScannerScreen>
             mirror: false,
           ),
       ];
-      reading = DocumentFrameReading.detected(
+      final reading = DocumentFrameReading.detected(
         corners: uprightCorners,
         source: DocumentDetectionSource.localFallback,
         frameSize: uprightSize,
         appliedRotationDegrees: rotDeg,
         confidence: signal.confidence,
       );
-    } else {
-      reading = DocumentFrameReading.empty(
-        source: DocumentDetectionSource.localFallback,
-        frameSize: uprightSize,
-        appliedRotationDegrees: rotDeg,
-      );
+      _applyTrackingDecision(_tracker.addReading(reading));
+      return;
     }
 
+    // Local detector found no candidate; probe native OpenCV if available
+    if (_useNativeEdges && !_nativeEdges.shouldFallback) {
+      _nativeEdges.pushFrame(
+        image,
+        sensorOrientation: sensorOrientation,
+        deviceOrientation: devOrientation,
+        isFrontCamera: isFrontCamera,
+      );
+      if (_nativeEmptyStreak >= _kNativeEmptyBeforeRecovery) {
+        final reading = DocumentFrameReading.empty(
+          source: DocumentDetectionSource.localFallback,
+          frameSize: uprightSize,
+          appliedRotationDegrees: rotDeg,
+        );
+        _applyTrackingDecision(_tracker.addReading(reading));
+      }
+      return;
+    }
+
+    final reading = DocumentFrameReading.empty(
+      source: DocumentDetectionSource.localFallback,
+      frameSize: uprightSize,
+      appliedRotationDegrees: rotDeg,
+    );
     _applyTrackingDecision(_tracker.addReading(reading));
   }
 

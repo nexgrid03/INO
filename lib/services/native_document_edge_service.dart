@@ -161,6 +161,12 @@ class NativeDocumentEdgeService {
           return;
         }
 
+        // On Android, reject background surfaces/desks/tables that touch camera borders.
+        if (!_isIOS && isBorderSurface(pts)) {
+          _emitEmpty();
+          return;
+        }
+
         // Android OpenCV provides no native probability (DocumentDetector._decode
         // synthesizes a geometric heuristic). Do not pass an invented confidence.
         final double? genuineConfidence = _isIOS ? corners.confidence : null;
@@ -249,6 +255,27 @@ class NativeDocumentEdgeService {
         ));
       } catch (_) {}
     }
+  }
+
+  /// Returns true if [corners] corresponds to an uncontained background surface
+  /// (e.g. a desk, table, or wall) touching camera viewport borders.
+  static bool isBorderSurface(List<Offset> corners, {double margin = 0.035}) {
+    if (corners.length != 4) return false;
+    int borderSides = 0;
+    for (int i = 0; i < 4; i++) {
+      final a = corners[i];
+      final b = corners[(i + 1) % 4];
+      if ((a.dx <= margin && b.dx <= margin) ||
+          (a.dx >= 1.0 - margin && b.dx >= 1.0 - margin) ||
+          (a.dy <= margin && b.dy <= margin) ||
+          (a.dy >= 1.0 - margin && b.dy >= 1.0 - margin)) {
+        borderSides++;
+      }
+    }
+    if (borderSides >= 3) return true;
+    final area = DocumentDetectionTracker.polygonArea(corners);
+    if (borderSides >= 2 && area > 0.65) return true;
+    return false;
   }
 
   /// Display rotation in degrees (Android `Surface.ROTATION_*` convention)
