@@ -260,7 +260,7 @@ class NativeDocumentEdgeService {
 
   /// Returns true if [corners] corresponds to an uncontained background surface
   /// (e.g. a desk, table, or wall) flush against camera viewport borders.
-  static bool isBorderSurface(List<Offset> corners, {double margin = 0.015}) {
+  static bool isBorderSurface(List<Offset> corners, {double margin = 0.025}) {
     if (corners.length != 4) return false;
     int borderSides = 0;
     for (int i = 0; i < 4; i++) {
@@ -273,9 +273,9 @@ class NativeDocumentEdgeService {
         borderSides++;
       }
     }
-    if (borderSides >= 4) return true;
+    if (borderSides >= 3) return true;
     final area = DocumentDetectionTracker.polygonArea(corners);
-    if (borderSides >= 3 && area > 0.85) return true;
+    if (borderSides >= 2 && area > 0.86) return true;
     return false;
   }
 

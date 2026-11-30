@@ -74,6 +74,7 @@ class LiveDocumentDetector {
   final Int32List _smooth = Int32List(_cellCount);
   final Int32List _paperSmooth = Int32List(_cellCount);
   final Int32List _grayTmp = Int32List(_cellCount);
+  final Int32List _gradRaw = Int32List(_cellCount);
   final Int32List _gradSmooth = Int32List(_cellCount);
   final Int32List _gradPaper = Int32List(_cellCount);
   final Int32List _chroma = Int32List(_cellCount);
@@ -337,6 +338,7 @@ class LiveDocumentDetector {
     //    handwritten ink & ruled lines inside white paper) + Sobel gradients.
     _boxBlur3x3(samples, _smooth);
     _grayClose3x3(samples, _grayTmp, _paperSmooth);
+    _sobelMagnitude(samples, _gradRaw);
     _sobelMagnitude(_smooth, _gradSmooth);
     _sobelMagnitude(_paperSmooth, _gradPaper);
     if (_hasChroma) {
@@ -512,6 +514,52 @@ class LiveDocumentDetector {
       );
     }
 
+    // Bounded Light-Paper vs Brighter White Wall/Table:
+    // Isolates slightly shaded white/off-white pages (e.g. 165..195) resting
+    // against a brighter white wall/table (e.g. 200..235) WITHOUT merging any
+    // dark desk edge at the bottom of the frame.
+    final int brightWall = ringStats.p85;
+    final int pageGapFromWall = brightWall - smoothCoreStats.median;
+    if (brightWall >= 140 && pageGapFromWall >= 8 && borderMeanGrad < 6.0) {
+      final bandThresh = (pageGapFromWall * 0.42).round().clamp(6, 18);
+      final hiCut = brightWall - bandThresh;
+      final loCut = brightWall - 72;
+      for (int i = 0; i < _cellCount; i++) {
+        final v = _paperSmooth[i];
+        _mask[i] = (v <= hiCut && v >= loCut && _gradSmooth[i] < 18) ? 1 : 0;
+      }
+      _collectBlobs(
+        candidates: candidates,
+        sourceGrid: _paperSmooth,
+        gradGrid: _gradRaw,
+        rx: rx,
+        ry: ry,
+        rw: rw,
+        rh: rh,
+        maxComponents: 3,
+      );
+    }
+
+    // Bright-Peak vs Light Surface (`ringStats.p75`):
+    // Isolates bright white paper on light grey/off-white tables even if dark
+    // desk edges on the bottom border pull `ringStats.median` downward.
+    if (coreStats.p85 - ringStats.p75 >= 10 && borderMeanGrad < 6.0) {
+      final hiRing = ringStats.p75;
+      for (int i = 0; i < _cellCount; i++) {
+        _mask[i] = (_paperSmooth[i] - hiRing >= 7 && _gradSmooth[i] < 18) ? 1 : 0;
+      }
+      _collectBlobs(
+        candidates: candidates,
+        sourceGrid: _paperSmooth,
+        gradGrid: _gradRaw,
+        rx: rx,
+        ry: ry,
+        rw: rw,
+        rh: rh,
+        maxComponents: 3,
+      );
+    }
+
     // ---- Strategy 1B: Bimodal / Otsu bright-paper segmentation ----
     // Handles LARGE notebook pages occupying 70%–95% of the camera frame where
     // the outer ring median is contaminated by the paper itself, while ringP15
@@ -591,12 +639,12 @@ class LiveDocumentDetector {
     );
 
     // ---- Strategy 3: Edge-enclosed region (white paper on white/light desk) ----
-    // Uses _gradSmooth (before _grayClose3x3 erases thin white-on-white
-    // contact shadows) and bases threshold on the calm border gradient rather
-    // than interior book print so paper edges stay intact.
+    // Uses _gradRaw + _gradSmooth (before _boxBlur3x3/_grayClose3x3 erase thin
+    // white-on-white shadows) and bases threshold on the calm border gradient
+    // rather than interior book print so paper edges stay intact.
     final edgeThresh = math.max(5, (borderMeanGrad * 1.45).round()).clamp(5, 11);
     for (int i = 0; i < _cellCount; i++) {
-      final g = math.max(_gradSmooth[i], _gradPaper[i]);
+      final g = math.max(_gradRaw[i], math.max(_gradSmooth[i], _gradPaper[i]));
       _mask[i] = g >= edgeThresh ? 1 : 0;
     }
     _dilate(_mask, _scratch);
@@ -604,8 +652,8 @@ class LiveDocumentDetector {
     _fillEnclosedInterior(_mask);
     _collectBlobs(
       candidates: candidates,
-      sourceGrid: _smooth,
-      gradGrid: _gradSmooth,
+      sourceGrid: _samples,
+      gradGrid: _gradRaw,
       rx: rx,
       ry: ry,
       rw: rw,
@@ -618,7 +666,7 @@ class LiveDocumentDetector {
     // 2-cell glare/lighting breaks along white-on-white corners before flood-fill.
     if (borderMeanGrad < 4.5) {
       for (int i = 0; i < _cellCount; i++) {
-        final g = math.max(_gradSmooth[i], _gradPaper[i]);
+        final g = math.max(_gradRaw[i], math.max(_gradSmooth[i], _gradPaper[i]));
         _mask[i] = g >= edgeThresh ? 1 : 0;
       }
       _dilate(_mask, _scratch);
@@ -628,8 +676,8 @@ class LiveDocumentDetector {
       _fillEnclosedInterior(_mask);
       _collectBlobs(
         candidates: candidates,
-        sourceGrid: _smooth,
-        gradGrid: _gradSmooth,
+        sourceGrid: _samples,
+        gradGrid: _gradRaw,
         rx: rx,
         ry: ry,
         rw: rw,

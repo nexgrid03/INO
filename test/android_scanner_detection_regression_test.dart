@@ -963,6 +963,53 @@ void main() {
         ]),
         isTrue,
       );
+      expect(
+        NativeDocumentEdgeService.isBorderSurface(const [
+          Offset(0.0, 0.0),
+          Offset(1.0, 0.0),
+          Offset(1.0, 0.78),
+          Offset(0.0, 0.78),
+        ]),
+        isTrue,
+        reason: '3-border uncontained wall/table drop-off must be rejected',
+      );
+    });
+
+    test('Handwritten notebook on bright white wall above + dark desk below detects notebook, not wall', () {
+      const page = Rect.fromLTRB(0.09, 0.27, 0.93, 0.78);
+      final frame = _yuvFrame((x, y) {
+        final nx = x / _w;
+        final ny = y / _h;
+        if (ny > 0.795) return 42; // dark desk at bottom
+        if (ny < 0.265) return 204; // bright off-white wall above
+        // Spine fold between left page and right page
+        if ((nx - 0.085).abs() < 0.012 && ny >= page.top && ny <= page.bottom) {
+          return 135;
+        }
+        // Right drop shadow
+        if ((nx - 0.935).abs() < 0.012 && ny >= page.top && ny <= page.bottom) {
+          return 130;
+        }
+        if (page.contains(Offset(nx, ny))) {
+          if (nx > 0.16 && nx < 0.86 && ny > 0.32 && ny < 0.74 && (y % 18 < 5)) {
+            return 55; // handwritten ink
+          }
+          return 186; // slightly shaded white notebook page
+        }
+        if (nx <= 0.08 && ny >= page.top && ny <= page.bottom) {
+          return 184; // left page extending off-screen
+        }
+        return 202; // right white wall margin
+      });
+
+      final signal = LiveDocumentDetector().analyze(frame);
+      expect(signal.corners, hasLength(4),
+          reason: 'Must detect actual notebook page instead of failing or grabbing top wall');
+      final minY = signal.corners!.map((c) => c.dy).reduce(math.min);
+      final maxY = signal.corners!.map((c) => c.dy).reduce(math.max);
+      expect(minY, greaterThan(0.18),
+          reason: 'Top border must snap to page (~0.27), NOT top of screen (0.0)');
+      expect(maxY, closeTo(0.78, 0.08));
     });
 
     test('Chroma separation detects white document on equal-brightness colored desk', () {
