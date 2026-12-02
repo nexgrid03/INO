@@ -124,6 +124,7 @@ class _ScannerScreenState extends State<ScannerScreen>
   bool _streaming = false;
   bool _useNativeEdges = true;
   int _nativeEmptyStreak = 0;
+  int _nativeDisagreeStreak = 0;
   DateTime? _detectionStartedAt;
   DateTime? _lastNativeEventAt;
   DateTime? _lastNativeProbeAt;
@@ -429,6 +430,7 @@ class _ScannerScreenState extends State<ScannerScreen>
     _lastStableCorners = null;
     _lastFocusPoint = null;
     _nativeEmptyStreak = 0;
+    _nativeDisagreeStreak = 0;
     _lastBlurry = false;
     _lastPoorLighting = false;
     if (!preserveCaptureLatch) {
@@ -472,6 +474,27 @@ class _ScannerScreenState extends State<ScannerScreen>
     _updateAnalysisSize(reading.frameSize);
 
     if (reading.isDetected) {
+      // While the local detector holds a lock (typical for white/light
+      // backgrounds, where OpenCV only hits now and then), a single native
+      // probe hit must not tear that lock down: doing so dropped the outline,
+      // reset the steady timer, and auto-capture never fired.
+      if (!DocumentDetectionTracker.shouldNativeTakeOver(
+        activeSource: _tracker.activeSource,
+        activeCorners: _tracker.activeCorners,
+        nativeCorners: reading.corners,
+        disagreeStreak: _nativeDisagreeStreak,
+      )) {
+        final active = _tracker.activeCorners;
+        final agrees = active != null &&
+            reading.corners != null &&
+            DocumentDetectionTracker.nativeAgreesWithLock(
+              active,
+              reading.corners!,
+            );
+        _nativeDisagreeStreak = agrees ? 0 : _nativeDisagreeStreak + 1;
+        return;
+      }
+      _nativeDisagreeStreak = 0;
       _nativeEmptyStreak = 0;
       _localDetector.reset();
       _applyTrackingDecision(_tracker.addReading(reading));
@@ -479,6 +502,7 @@ class _ScannerScreenState extends State<ScannerScreen>
     }
 
     _nativeEmptyStreak++;
+    _nativeDisagreeStreak = 0;
     // While actively locked on localFallback, don't let native empty ticks
     // disrupt local tracking; let `_onFrame` manage missed frames.
     if (_tracker.activeCorners != null &&

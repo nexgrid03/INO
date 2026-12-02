@@ -2,6 +2,8 @@ import 'dart:developer' as developer;
 import 'dart:io';
 import 'dart:isolate';
 import 'dart:math' as math;
+import 'dart:typed_data';
+import 'dart:ui' as ui;
 import 'dart:ui' show Offset;
 
 import 'package:document_scan/document_scan.dart';
@@ -88,6 +90,29 @@ class ScanCaptureProcessor {
       } catch (_) {}
     }
 
+    // Android fast path: ONE engine-native, downscaled decode shared by still
+    // re-detection and the perspective warp. The generic path below decodes
+    // the full-sensor JPEG in pure Dart up to three times (still detector,
+    // plugin crop, rectify fallback), which took many seconds after every
+    // capture, and longest on white/light backgrounds, where native OpenCV
+    // misses and the Dart still detector has to run too.
+    if (_isAndroid) {
+      try {
+        final fast = await _processAndroid(
+          capturePath: capturePath,
+          liveOutline: liveOutline,
+        );
+        if (fast != null) {
+          sw.stop();
+          developer.log(
+            '[perf.capture] stage=process branch=android_${fast.branch} hadLiveOutline=$hadLiveOutline ms=${sw.elapsedMilliseconds}',
+            name: 'perf.capture',
+          );
+          return fast.path;
+        }
+      } catch (_) {}
+    }
+
     final input = ScanInput.file(capturePath);
 
     // 1) Re-detect document corners on the full-resolution captured still first
@@ -169,8 +194,9 @@ class ScanCaptureProcessor {
   /// pages, curved bindings, white-on-light contrast, and shadows.
   @visibleForTesting
   static Future<({List<Offset>? corners, String source})> detectStillCorners(
-    String capturePath,
-  ) async {
+    String capturePath, {
+    Future<List<Offset>?> Function()? localDetect,
+  }) async {
     for (final sensitivity in const [
       DetectionSensitivity.balanced,
       DetectionSensitivity.lenient,
@@ -193,9 +219,10 @@ class ScanCaptureProcessor {
     }
 
     try {
-      final fallbackPts = await LiveDocumentDetector.detectInImageFile(
-        capturePath,
-      ).timeout(
+      final fallbackPts = await (localDetect != null
+              ? localDetect()
+              : LiveDocumentDetector.detectInImageFile(capturePath))
+          .timeout(
         const Duration(milliseconds: 2500),
         onTimeout: () => null,
       );
@@ -232,6 +259,222 @@ class ScanCaptureProcessor {
       Offset(detected.bottomRight.x, detected.bottomRight.y),
       Offset(detected.bottomLeft.x, detected.bottomLeft.y),
     ];
+  }
+
+  /// Android capture pipeline. Returns null only if the engine could not decode
+  /// the capture, so the caller can fall back to the generic path.
+  static Future<({String path, String branch})?> _processAndroid({
+    required String capturePath,
+    List<Offset>? liveOutline,
+  }) async {
+    final decoded = await decodeUprightRgba(
+      capturePath,
+      maxDimension: kAndroidMaxCaptureDimension,
+    );
+    if (decoded == null) return null;
+
+    final still = await detectStillCorners(
+      capturePath,
+      localDetect: () async => LiveDocumentDetector.detectInRgba(
+        decoded.rgba,
+        decoded.width,
+        decoded.height,
+      ),
+    );
+    final List<Offset>? corners;
+    final String branch;
+    if (_toDocumentCorners(still.corners) != null) {
+      corners = DocumentDetectionTracker.orderClockwise(still.corners!);
+      branch = 'still_${still.source}_crop';
+    } else if (_toDocumentCorners(liveOutline) != null) {
+      corners = DocumentDetectionTracker.orderClockwise([
+        for (final p in liveOutline!)
+          Offset(p.dx.clamp(0.0, 1.0), p.dy.clamp(0.0, 1.0)),
+      ]);
+      branch = 'live_fallback_crop';
+    } else {
+      corners = null;
+      branch = 'upright_fallback';
+    }
+
+    final outPath =
+        '${File(capturePath).parent.path}/ino_scan_${DateTime.now().microsecondsSinceEpoch}.jpg';
+    final flat = corners == null
+        ? null
+        : <double>[for (final c in corners) ...[c.dx, c.dy]];
+    final pixels = TransferableTypedData.fromList([decoded.rgba]);
+    final width = decoded.width;
+    final height = decoded.height;
+    final ok = await Isolate.run(
+      () => _warpAndEncodeSync(
+        pixels,
+        width,
+        height,
+        flat,
+        outPath,
+        kAndroidMaxCaptureDimension,
+      ),
+    );
+    if (!ok) return null;
+    return (path: outPath, branch: branch);
+  }
+
+  /// Decodes [path] with the engine's native codec (EXIF orientation applied),
+  /// downscaled so the long side is at most [maxDimension], and returns the
+  /// pixels as tightly packed RGBA8888. Far faster than a pure-Dart decode of a
+  /// 12–50 MP camera JPEG, and it runs off the UI thread.
+  @visibleForTesting
+  static Future<({Uint8List rgba, int width, int height})?> decodeUprightRgba(
+    String path, {
+    required int maxDimension,
+  }) async {
+    ui.Codec? codec;
+    ui.Image? image;
+    try {
+      final bytes = await File(path).readAsBytes();
+      final buffer = await ui.ImmutableBuffer.fromUint8List(bytes);
+      codec = await ui.instantiateImageCodecWithSize(
+        buffer,
+        getTargetSize: (int w, int h) {
+          if (math.max(w, h) <= maxDimension) return ui.TargetImageSize();
+          return w >= h
+              ? ui.TargetImageSize(width: maxDimension)
+              : ui.TargetImageSize(height: maxDimension);
+        },
+      );
+      image = (await codec.getNextFrame()).image;
+      final data = await image.toByteData(format: ui.ImageByteFormat.rawRgba);
+      if (data == null) return null;
+      return (
+        rgba: data.buffer.asUint8List(data.offsetInBytes, data.lengthInBytes),
+        width: image.width,
+        height: image.height,
+      );
+    } catch (_) {
+      return null;
+    } finally {
+      image?.dispose();
+      codec?.dispose();
+    }
+  }
+
+  /// Background-isolate step: projective (homography) warp of the [corners]
+  /// quad out of the RGBA source, or the whole frame when [corners] is null,
+  /// then JPEG encode to [outPath]. Returns false on failure.
+  static Future<bool> _warpAndEncodeSync(
+    TransferableTypedData pixels,
+    int w,
+    int h,
+    List<double>? corners,
+    String outPath,
+    int maxDimension,
+  ) async {
+    try {
+      final src = pixels.materialize().asUint8List();
+      final img.Image out;
+      if (corners == null) {
+        out = img.Image.fromBytes(
+          width: w,
+          height: h,
+          bytes: src.buffer,
+          numChannels: 4,
+        ).convert(numChannels: 3);
+      } else {
+        out = _homographyWarp(src, w, h, corners, maxDimension);
+      }
+      await File(outPath).writeAsBytes(img.encodeJpg(out, quality: 95));
+      return true;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  /// Inverse-maps every output pixel through the unit-square→quad homography
+  /// and samples the RGBA source bilinearly. A homography (not a bilinear
+  /// blend of corners) is what keeps a tilted page's text evenly spaced.
+  static img.Image _homographyWarp(
+    Uint8List src,
+    int w,
+    int h,
+    List<double> c,
+    int maxDimension,
+  ) {
+    final x0 = c[0] * (w - 1), y0 = c[1] * (h - 1); // TL
+    final x1 = c[2] * (w - 1), y1 = c[3] * (h - 1); // TR
+    final x2 = c[4] * (w - 1), y2 = c[5] * (h - 1); // BR
+    final x3 = c[6] * (w - 1), y3 = c[7] * (h - 1); // BL
+
+    double dist(double ax, double ay, double bx, double by) =>
+        math.sqrt((ax - bx) * (ax - bx) + (ay - by) * (ay - by));
+    var outW = ((dist(x0, y0, x1, y1) + dist(x3, y3, x2, y2)) / 2).round();
+    var outH = ((dist(x0, y0, x3, y3) + dist(x1, y1, x2, y2)) / 2).round();
+    final longSide = math.max(outW, outH);
+    if (longSide > maxDimension) {
+      final s = maxDimension / longSide;
+      outW = (outW * s).round();
+      outH = (outH * s).round();
+    }
+    outW = outW.clamp(16, maxDimension);
+    outH = outH.clamp(16, maxDimension);
+
+    // Heckbert's square-to-quad: x = (a u + b v + c) / (g u + h v + 1).
+    final sx = x0 - x1 + x2 - x3;
+    final sy = y0 - y1 + y2 - y3;
+    double a, b, d, e, g, hh;
+    if (sx.abs() < 1e-9 && sy.abs() < 1e-9) {
+      a = x1 - x0;
+      b = x3 - x0;
+      d = y1 - y0;
+      e = y3 - y0;
+      g = 0;
+      hh = 0;
+    } else {
+      final dx1 = x1 - x2, dx2 = x3 - x2, dy1 = y1 - y2, dy2 = y3 - y2;
+      final den = dx1 * dy2 - dx2 * dy1;
+      g = (sx * dy2 - dx2 * sy) / den;
+      hh = (dx1 * sy - sx * dy1) / den;
+      a = x1 - x0 + g * x1;
+      b = x3 - x0 + hh * x3;
+      d = y1 - y0 + g * y1;
+      e = y3 - y0 + hh * y3;
+    }
+
+    final out = Uint8List(outW * outH * 3);
+    final maxX = w - 1, maxY = h - 1;
+    final du = outW > 1 ? 1.0 / (outW - 1) : 0.0;
+    final dv = outH > 1 ? 1.0 / (outH - 1) : 0.0;
+    var o = 0;
+    for (var py = 0; py < outH; py++) {
+      final v = py * dv;
+      final bx = b * v + x0, by = e * v + y0, bz = hh * v + 1.0;
+      for (var px = 0; px < outW; px++) {
+        final u = px * du;
+        final z = g * u + bz;
+        var fx = (a * u + bx) / z;
+        var fy = (d * u + by) / z;
+        if (fx < 0) fx = 0;
+        if (fy < 0) fy = 0;
+        if (fx > maxX) fx = maxX.toDouble();
+        if (fy > maxY) fy = maxY.toDouble();
+        final ix = fx.toInt(), iy = fy.toInt();
+        final ix1 = ix < maxX ? ix + 1 : ix;
+        final iy1 = iy < maxY ? iy + 1 : iy;
+        final tx = fx - ix, ty = fy - iy;
+        final i00 = (iy * w + ix) * 4, i10 = (iy * w + ix1) * 4;
+        final i01 = (iy1 * w + ix) * 4, i11 = (iy1 * w + ix1) * 4;
+        for (var ch = 0; ch < 3; ch++) {
+          final top = src[i00 + ch] + (src[i10 + ch] - src[i00 + ch]) * tx;
+          final bot = src[i01 + ch] + (src[i11 + ch] - src[i01 + ch]) * tx;
+          out[o++] = (top + (bot - top) * ty).round();
+        }
+      }
+    }
+    return img.Image.fromBytes(
+      width: outW,
+      height: outH,
+      bytes: out.buffer,
+      numChannels: 3,
+    );
   }
 
   static DocumentCorners? _toDocumentCorners(List<Offset>? outline) {

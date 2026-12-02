@@ -291,6 +291,43 @@ class LiveDocumentDetector {
     ];
   }
 
+  /// Same still detection as [detectInImageFile], on pixels that are already
+  /// decoded and upright (RGBA8888, tightly packed). The detector only samples
+  /// an 80×80 grid, so this costs a few milliseconds and needs no isolate.
+  static List<Offset>? detectInRgba(Uint8List rgba, int width, int height) {
+    if (width < 16 || height < 16 || rgba.length < width * height * 4) {
+      return null;
+    }
+    final image = img.Image.fromBytes(
+      width: width,
+      height: height,
+      bytes: rgba.buffer,
+      bytesOffset: rgba.offsetInBytes,
+      numChannels: 4,
+    );
+    final flat = _validatedCorners(LiveDocumentDetector().analyzeImage(image));
+    if (flat == null) return null;
+    return [
+      Offset(flat[0], flat[1]),
+      Offset(flat[2], flat[3]),
+      Offset(flat[4], flat[5]),
+      Offset(flat[6], flat[7]),
+    ];
+  }
+
+  static List<double>? _validatedCorners(DocumentSignal signal) {
+    final corners = signal.corners;
+    if (corners == null ||
+        corners.length != 4 ||
+        signal.confidence < 0.36 ||
+        !DocumentDetectionTracker.isValidDocumentQuad(corners)) {
+      return null;
+    }
+    return <double>[
+      for (final c in corners) ...[c.dx, c.dy],
+    ];
+  }
+
   static Future<List<double>?> _detectInImageFileSync(String path) async {
     try {
       final bytes = await File(path).readAsBytes();

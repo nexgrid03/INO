@@ -439,7 +439,8 @@ void main() {
       );
       expect(lockedB.state, ScannerState.documentDetected);
 
-      // Source switch at same coordinates still revalidates cleanly before locking.
+      // Source switch onto the SAME page is an engine handover: the lock is
+      // kept (no revalidation), only the active source changes.
       now = now.add(const Duration(milliseconds: 80));
       final switched = tracker.addReading(
         DocumentFrameReading.detected(
@@ -448,20 +449,35 @@ void main() {
           confidence: 0.72,
         ),
       );
-      expect(switched.state, ScannerState.detecting);
-      expect(switched.corners, isNull);
-      expect(switched.revalidated, isTrue);
+      expect(switched.state, ScannerState.documentDetected);
+      expect(switched.corners, isNotNull);
+      expect(switched.revalidated, isFalse);
+      expect(switched.detectionSource, DocumentDetectionSource.localFallback);
+
+      // Source switch onto a DIFFERENT region (beyond engine agreement but
+      // below the sudden-jump distance) still revalidates: no lock inheritance.
+      now = now.add(const Duration(milliseconds: 80));
+      final shifted = [for (final p in _quadB) p.translate(-0.08, -0.08)];
+      final otherObject = tracker.addReading(
+        DocumentFrameReading.detected(
+          corners: shifted,
+          source: DocumentDetectionSource.androidNativeOpenCv,
+        ),
+      );
+      expect(otherObject.state, ScannerState.detecting);
+      expect(otherObject.corners, isNull);
+      expect(otherObject.revalidated, isTrue);
 
       now = now.add(const Duration(milliseconds: 80));
       final confirmedSwitch = tracker.addReading(
         DocumentFrameReading.detected(
-          corners: _quadB,
-          source: DocumentDetectionSource.localFallback,
-          confidence: 0.75,
+          corners: shifted,
+          source: DocumentDetectionSource.androidNativeOpenCv,
         ),
       );
       expect(confirmedSwitch.state, ScannerState.documentDetected);
-      expect(confirmedSwitch.detectionSource, DocumentDetectionSource.localFallback);
+      expect(confirmedSwitch.detectionSource,
+          DocumentDetectionSource.androidNativeOpenCv);
     });
 
     test('blur and poor exposure block new lock but recover immediately once sharp & well-lit', () {

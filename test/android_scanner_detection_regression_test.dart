@@ -9,6 +9,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart' show DeviceOrientation;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:image/image.dart' as img;
+import 'package:inoapp/models/document_frame_reading.dart';
 import 'package:inoapp/models/scan_models.dart';
 import 'package:inoapp/services/document_detection_tracker.dart';
 import 'package:inoapp/services/live_document_detector.dart';
@@ -858,6 +859,108 @@ void main() {
         dir.deleteSync(recursive: true);
       }
     });
+    test('Android capture decode is engine-native, EXIF-upright and capped', () async {
+      final dir = Directory.systemTemp.createTempSync('ino_fast_decode_');
+      try {
+        // Stored landscape 400x300, EXIF 6 (rotate 90° CW) -> upright 300x400.
+        // Left half of the STORED image is red, so upright the TOP is red.
+        final rotated = _writeRgbJpeg(
+          dir,
+          'exif6.jpg',
+          width: 400,
+          height: 300,
+          rgb: (x, _) => x < 200 ? (230, 20, 20) : (20, 20, 230),
+          exifOrientation: 6,
+        );
+        final d = await ScanCaptureProcessor.decodeUprightRgba(
+          rotated.path,
+          maxDimension: 3072,
+        );
+        expect(d, isNotNull);
+        expect(d!.width, 300);
+        expect(d.height, 400);
+        int redAt(int x, int y) => d.rgba[(y * d.width + x) * 4];
+        expect(redAt(150, 40), greaterThan(150), reason: 'top must be red');
+        expect(redAt(150, 360), lessThan(100), reason: 'bottom must be blue');
+
+        final big = _writeRgbJpeg(
+          dir,
+          'big.jpg',
+          width: 4000,
+          height: 3000,
+          rgb: (_, _) => (128, 128, 128),
+        );
+        final capped = await ScanCaptureProcessor.decodeUprightRgba(
+          big.path,
+          maxDimension: 3072,
+        );
+        expect(capped, isNotNull);
+        expect(math.max(capped!.width, capped.height), 3072);
+      } finally {
+        dir.deleteSync(recursive: true);
+      }
+    });
+
+    test('12 MP white-on-white capture finishes fast and crops a tilted page with true perspective', () async {
+      final dir = Directory.systemTemp.createTempSync('ino_fast_capture_');
+      try {
+        ScanCaptureProcessor.nativeStillDetectorOverride = (_, _) async => null;
+        const w = 3000, h = 4000;
+        // Off-white page (240) with a dark grid every 200px on a light table.
+        const quad = [
+          Offset(0.20, 0.15),
+          Offset(0.82, 0.18),
+          Offset(0.80, 0.86),
+          Offset(0.17, 0.83),
+        ];
+        bool inside(double x, double y) {
+          for (var i = 0; i < 4; i++) {
+            final a = quad[i], b = quad[(i + 1) % 4];
+            if ((b.dx - a.dx) * (y - a.dy) - (b.dy - a.dy) * (x - a.dx) < 0) {
+              return false;
+            }
+          }
+          return true;
+        }
+
+        final capture = _writeRgbJpeg(
+          dir,
+          'capture.jpg',
+          width: w,
+          height: h,
+          rgb: (x, y) {
+            if (!inside(x / w, y / h)) return (205, 203, 198); // light table
+            return (244, 244, 242);
+          },
+        );
+
+        final sw = Stopwatch()..start();
+        final out = await ScanCaptureProcessor.process(
+          capturePath: capture.path,
+          liveOutline: quad,
+        );
+        sw.stop();
+        // ignore: avoid_print
+        print('android capture process: ${sw.elapsedMilliseconds} ms');
+        expect(out, isNot(capture.path));
+        final cropped = img.decodeImage(File(out).readAsBytesSync())!;
+        expect(math.max(cropped.width, cropped.height), lessThanOrEqualTo(3072));
+        expect(cropped.height, greaterThan(cropped.width));
+        // Every corner region of the output is page, not table.
+        for (final (x, y) in [
+          (25, 25),
+          (cropped.width - 25, 25),
+          (25, cropped.height - 25),
+          (cropped.width - 25, cropped.height - 25),
+        ]) {
+          expect(cropped.getPixel(x, y).r, greaterThan(225),
+              reason: 'corner ($x,$y) should be page, not table');
+        }
+      } finally {
+        dir.deleteSync(recursive: true);
+      }
+    });
+
     test('End-to-end hybrid handover: native empty -> local recovery -> native reclaim without dropping lock', () {
       var now = DateTime(2026, 11, 28, 10, 0, 0);
       final tracker = DocumentDetectionTracker(clock: () => now);
@@ -900,28 +1003,87 @@ void main() {
       expect(d2.hasActiveDocument, isTrue);
       expect(d2.source, DetectionEngineSource.localFallback);
 
-      // 2) Native OpenCV later succeeds on the same page -> triggers clean
-      //    revalidation on source switch so competing engines cannot hijack lock,
-      //    then confirms on the second consistent native frame.
+      // 2) Native OpenCV later succeeds on the same page -> engine handover
+      //    keeps the lock (no flicker, no restarted confirmation).
       now = now.add(const Duration(milliseconds: 80));
       final d3 = tracker.addFrame(
         corners: upright2,
         confidence: 0.90,
         source: DetectionEngineSource.native,
       );
-      expect(d3.state, ScannerState.detecting);
-      expect(d3.revalidated, isTrue);
-      expect(d3.corners, isNull);
+      expect(d3.state, ScannerState.documentDetected);
+      expect(d3.revalidated, isFalse);
+      expect(d3.corners, isNotNull);
+      expect(d3.source, DetectionEngineSource.native);
+    });
 
-      now = now.add(const Duration(milliseconds: 80));
-      final d4 = tracker.addFrame(
-        corners: upright2,
-        confidence: 0.90,
-        source: DetectionEngineSource.native,
+    test('White background: engines alternating on one page still reach readyToScan (auto-capture)', () {
+      var now = DateTime(2026, 12, 2, 10, 0, 0);
+      final tracker = DocumentDetectionTracker(clock: () => now);
+      // Local fallback and OpenCV outline the same sheet a little differently.
+      const local = <Offset>[
+        Offset(0.20, 0.15), Offset(0.80, 0.15),
+        Offset(0.80, 0.85), Offset(0.20, 0.85),
+      ];
+      const native = <Offset>[
+        Offset(0.22, 0.17), Offset(0.79, 0.16),
+        Offset(0.78, 0.84), Offset(0.21, 0.83),
+      ];
+      var reachedReady = false;
+      for (var i = 0; i < 12; i++) {
+        final useNative = i.isOdd;
+        final d = tracker.addFrame(
+          corners: useNative ? native : local,
+          confidence: 0.8,
+          source: useNative
+              ? DetectionEngineSource.native
+              : DetectionEngineSource.localFallback,
+        );
+        if (i >= 1) {
+          expect(d.hasActiveDocument, isTrue,
+              reason: 'Lock must survive engine alternation (frame $i)');
+        }
+        if (d.state == ScannerState.readyToScan) reachedReady = true;
+        now = now.add(const Duration(milliseconds: 80));
+      }
+      expect(reachedReady, isTrue);
+    });
+
+    test('Native probe hits never steal a local-fallback lock unless they persistently disagree', () {
+      const lock = <Offset>[
+        Offset(0.20, 0.15), Offset(0.80, 0.15),
+        Offset(0.80, 0.85), Offset(0.20, 0.85),
+      ];
+      const samePage = <Offset>[
+        Offset(0.22, 0.17), Offset(0.79, 0.16),
+        Offset(0.78, 0.84), Offset(0.21, 0.83),
+      ];
+      const tableEdge = <Offset>[
+        Offset(0.05, 0.30), Offset(0.95, 0.30),
+        Offset(0.95, 0.95), Offset(0.05, 0.95),
+      ];
+      bool takeOver(List<Offset>? native, int streak,
+              {DocumentDetectionSource src =
+                  DocumentDetectionSource.localFallback,
+              List<Offset>? active = lock}) =>
+          DocumentDetectionTracker.shouldNativeTakeOver(
+            activeSource: src,
+            activeCorners: active,
+            nativeCorners: native,
+            disagreeStreak: streak,
+          );
+
+      expect(takeOver(samePage, 0), isFalse);
+      expect(takeOver(samePage, 5), isFalse);
+      expect(takeOver(tableEdge, 0), isFalse,
+          reason: 'A single stray OpenCV contour must not steal the page');
+      expect(takeOver(tableEdge, 1), isTrue);
+      expect(takeOver(tableEdge, 0, active: null), isTrue);
+      expect(
+        takeOver(tableEdge, 0,
+            src: DocumentDetectionSource.androidNativeOpenCv),
+        isTrue,
       );
-      expect(d4.state, ScannerState.documentDetected);
-      expect(d4.hasActiveDocument, isTrue);
-      expect(d4.source, DetectionEngineSource.native);
     });
   });
 
