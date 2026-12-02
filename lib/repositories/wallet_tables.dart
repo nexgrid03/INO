@@ -4,7 +4,6 @@ import 'package:flutter/foundation.dart' show kDebugMode;
 import 'package:supabase_flutter/supabase_flutter.dart';
 
 import '../core/net/net_guard.dart';
-import '../services/wallet_store.dart';
 
 /// Resolves a wallet label ("Property Wallet") to the Postgres table holding
 /// its records ("w_property_wallet").

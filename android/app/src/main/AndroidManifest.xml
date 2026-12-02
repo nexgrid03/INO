@@ -1,64 +1,57 @@
+
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     xmlns:tools="http://schemas.android.com/tools">
-    <!-- Network access for Supabase auth / Google Sign-In (release builds must
-         not rely on this being merged in from a plugin manifest). -->
+
+    <!-- Network access -->
     <uses-permission android:name="android.permission.INTERNET" />
 
-    <!-- Biometric app-lock (fingerprint / Face unlock). -->
+    <!-- Biometric authentication -->
     <uses-permission android:name="android.permission.USE_BIOMETRIC" />
 
-    <!-- Reminder push notifications (FCM). Android 13+ (API 33) requires this
-         as a RUNTIME permission - PushService.init() prompts for it. Without
-         the prompt being granted, messages are delivered to the app but the
-         system never shows them, which looks exactly like "push is broken". -->
+    <!-- Push notifications -->
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
 
-    <!-- Exact-time reminders (flutter_local_notifications zonedSchedule).
-         SCHEDULE_EXACT_ALARM is user-granted on Android 13+; ReminderScheduler
-         asks for it when the first timed reminder is created and falls back to
-         an inexact alarm if refused. RECEIVE_BOOT_COMPLETED lets the plugin
-         re-arm pending reminders after a reboot - without it every scheduled
-         reminder is silently lost when the phone restarts. -->
+    <!-- Exact-time reminders -->
     <uses-permission android:name="android.permission.SCHEDULE_EXACT_ALARM" />
-    <uses-permission android:name="android.permission.USE_EXACT_ALARM" />
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
     <uses-permission android:name="android.permission.VIBRATE" />
 
-    <!-- Voice navigation: on-device speech recognition needs the microphone. -->
+    <!-- Voice navigation -->
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
 
-    <!-- Scanner: camera only. -->
+    <!-- Camera -->
     <uses-permission android:name="android.permission.CAMERA" />
 
-    <!-- Gallery import deliberately declares NO media permission.
-         image_picker uses the Android 13+ system Photo Picker (and
-         ACTION_GET_CONTENT below that), which returns a user-chosen content URI
-         and needs no READ_MEDIA_* / READ_EXTERNAL_STORAGE grant.
-
-         Google Play's Photo and Video Permissions policy requires exactly this:
-         an app with occasional, one-off image access must use the Photo Picker
-         and must NOT declare the broad permissions. Declaring them triggers a
-         policy declaration form and likely rejection for this use case.
-
-         The three tools:node="remove" entries below strip permissions that
-         plugin manifests merge in uninvited - open_filex contributes
-         READ_MEDIA_VIDEO and READ_MEDIA_AUDIO, neither of which this app uses.
-         Verify after any dependency bump with:
-           build/app/outputs/logs/manifest-merger-release-report.txt -->
-    <uses-permission android:name="android.permission.READ_MEDIA_IMAGES"
-        tools:node="remove" />
-    <uses-permission android:name="android.permission.READ_MEDIA_VIDEO"
-        tools:node="remove" />
-    <uses-permission android:name="android.permission.READ_MEDIA_AUDIO"
+    <!-- Remove unnecessary media permissions -->
+    <uses-permission
+        android:name="android.permission.READ_MEDIA_IMAGES"
         tools:node="remove" />
 
-    <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE"
-        android:maxSdkVersion="32" tools:node="remove" />
-    <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE"
-        android:maxSdkVersion="28" tools:node="remove" />
+    <uses-permission
+        android:name="android.permission.READ_MEDIA_VIDEO"
+        tools:node="remove" />
 
-    <uses-feature android:name="android.hardware.camera" android:required="false" />
-    <uses-feature android:name="android.hardware.camera.autofocus" android:required="false" />
+    <uses-permission
+        android:name="android.permission.READ_MEDIA_AUDIO"
+        tools:node="remove" />
+
+    <uses-permission
+        android:name="android.permission.READ_EXTERNAL_STORAGE"
+        android:maxSdkVersion="32"
+        tools:node="remove" />
+
+    <uses-permission
+        android:name="android.permission.WRITE_EXTERNAL_STORAGE"
+        android:maxSdkVersion="28"
+        tools:node="remove" />
+
+    <uses-feature
+        android:name="android.hardware.camera"
+        android:required="false" />
+
+    <uses-feature
+        android:name="android.hardware.camera.autofocus"
+        android:required="false" />
 
     <application
         android:label="INO"
@@ -70,35 +63,32 @@
         android:networkSecurityConfig="@xml/network_security_config"
         android:hardwareAccelerated="true"
         android:largeHeap="true">
-        <!-- Preload the ML Kit modules from Google Play services: the document
-             scanner and the OCR (text-recognition) model, so both are ready on
-             first use instead of downloading on demand. -->
+
+        <!-- ML Kit dependencies -->
         <meta-data
             android:name="com.google.mlkit.vision.DEPENDENCIES"
             android:value="docscanner,ocr" />
 
-        <!-- ================= Reminder push notifications (FCM) ================= -->
-        <!-- The channel a BACKGROUND message lands in when the system builds the
-             notification itself (the app isn't running, so no Dart code picks a
-             channel). Must match the id PushService creates via
-             flutter_local_notifications, or Android 8+ drops the message with
-             "no such channel". -->
+        <!-- Firebase notification channel -->
         <meta-data
             android:name="com.google.firebase.messaging.default_notification_channel_id"
             android:value="ino_reminders" />
-        <!-- Monochrome status-bar icon. Android tints this by the accent colour;
-             a full-colour icon renders as a white square. -->
+
+        <!-- Notification icon -->
         <meta-data
             android:name="com.google.firebase.messaging.default_notification_icon"
             android:resource="@drawable/ic_notification" />
+
+        <!-- Notification color -->
         <meta-data
             android:name="com.google.firebase.messaging.default_notification_color"
             android:resource="@color/ino_notification_accent" />
 
-        <!-- Explicitly deactivate Firebase Analytics auto-collection (Analytics SDK not used) -->
+        <!-- Disable Firebase Analytics auto-collection -->
         <meta-data
             android:name="firebase_analytics_collection_deactivated"
             android:value="true" />
+
         <activity
             android:name=".MainActivity"
             android:exported="true"
@@ -108,137 +98,130 @@
             android:configChanges="orientation|keyboardHidden|keyboard|screenSize|smallestScreenSize|locale|layoutDirection|fontScale|screenLayout|density|uiMode"
             android:hardwareAccelerated="true"
             android:windowSoftInputMode="adjustResize">
-            <!-- Specifies an Android theme to apply to this Activity as soon as
-                 the Android process has started. This theme is visible to the user
-                 while the Flutter UI initializes. After that, this theme continues
-                 to determine the Window background behind the Flutter UI. -->
+
+            <!-- Flutter normal theme -->
             <meta-data
-              android:name="io.flutter.embedding.android.NormalTheme"
-              android:resource="@style/NormalTheme"
-              />
+                android:name="io.flutter.embedding.android.NormalTheme"
+                android:resource="@style/NormalTheme" />
+
+            <!-- Main launcher -->
             <intent-filter>
-                <action android:name="android.intent.action.MAIN"/>
-                <category android:name="android.intent.category.LAUNCHER"/>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
 
-            <!-- ============ Secure Document Sharing - deep links ============ -->
-            <!-- Android App Links: a scanned share URL opens INO directly.
-                 android:autoVerify triggers domain verification against
-                 https://<host>/.well-known/assetlinks.json (see DEEP_LINKING.md).
-                 When INO is NOT installed, the same https link opens in the
-                 browser as normal - nothing else is needed for that fallback. -->
+            <!-- ============================================ -->
+            <!-- INO SECURE DOCUMENT SHARING - HTTPS DEEP LINKS -->
+            <!-- New domain: ino-share-web1.vercel.app -->
+            <!-- ============================================ -->
+
+            <!-- Share links: /s/ -->
             <intent-filter android:autoVerify="true">
                 <action android:name="android.intent.action.VIEW" />
                 <category android:name="android.intent.category.DEFAULT" />
                 <category android:name="android.intent.category.BROWSABLE" />
                 <data
                     android:scheme="https"
-                    android:host="share.inoapp.com"
+                    android:host="ino-share-web1.vercel.app"
                     android:pathPrefix="/s/" />
             </intent-filter>
 
+            <!-- View links: /v/ -->
             <intent-filter android:autoVerify="true">
                 <action android:name="android.intent.action.VIEW" />
                 <category android:name="android.intent.category.DEFAULT" />
                 <category android:name="android.intent.category.BROWSABLE" />
                 <data
                     android:scheme="https"
-                    android:host="share.inoapp.com"
+                    android:host="ino-share-web1.vercel.app"
                     android:pathPrefix="/v/" />
             </intent-filter>
 
+            <!-- Share links: /share/ -->
             <intent-filter android:autoVerify="true">
                 <action android:name="android.intent.action.VIEW" />
                 <category android:name="android.intent.category.DEFAULT" />
                 <category android:name="android.intent.category.BROWSABLE" />
                 <data
                     android:scheme="https"
-                    android:host="share.inoapp.com"
+                    android:host="ino-share-web1.vercel.app"
                     android:pathPrefix="/share/" />
             </intent-filter>
 
-            <!-- Custom-scheme fallback - ALWAYS opens the app (no domain
-                 verification needed). Used for testing and any non-web trigger:
-                 ino://share/<share_id> -->
+            <!-- Custom scheme fallback: ino://share/<share_id> -->
             <intent-filter>
                 <action android:name="android.intent.action.VIEW" />
                 <category android:name="android.intent.category.DEFAULT" />
                 <category android:name="android.intent.category.BROWSABLE" />
-                <data android:scheme="ino" android:host="share" />
+                <data
+                    android:scheme="ino"
+                    android:host="share" />
             </intent-filter>
 
-            <!-- View Once (one-time links). The https App Link above already
-                 covers /share/v/<token> via its /share/ prefix; this is the
-                 custom-scheme fallback: ino://viewonce/<token>.
-
-                 A one-time link is routed to the GATED viewer, which warns the
-                 recipient before spending their single view - so merely opening
-                 the app from this intent never burns the share. -->
+            <!-- View Once fallback: ino://viewonce/<token> -->
             <intent-filter>
                 <action android:name="android.intent.action.VIEW" />
                 <category android:name="android.intent.category.DEFAULT" />
                 <category android:name="android.intent.category.BROWSABLE" />
-                <data android:scheme="ino" android:host="viewonce" />
+                <data
+                    android:scheme="ino"
+                    android:host="viewonce" />
             </intent-filter>
+
         </activity>
-        <!-- Receivers that fire scheduled (exact-time) reminders and re-arm
-             them after a reboot / app update. Required by
-             flutter_local_notifications for zonedSchedule to work at all. -->
+
+        <!-- Scheduled notification receiver -->
         <receiver
             android:name="com.dexterous.flutterlocalnotifications.ScheduledNotificationReceiver"
             android:exported="false" />
+
+        <!-- Notification boot receiver -->
         <receiver
             android:name="com.dexterous.flutterlocalnotifications.ScheduledNotificationBootReceiver"
             android:exported="false">
+
             <intent-filter>
                 <action android:name="android.intent.action.BOOT_COMPLETED" />
                 <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
                 <action android:name="android.intent.action.QUICKBOOT_POWERON" />
                 <action android:name="com.htc.intent.action.QUICKBOOT_POWERON" />
             </intent-filter>
+
         </receiver>
 
-        <!-- Don't delete the meta-data below.
-             This is used by the Flutter tool to generate GeneratedPluginRegistrant.java -->
+        <!-- Flutter embedding -->
         <meta-data
             android:name="flutterEmbedding"
             android:value="2" />
+
     </application>
-    <!-- Required to query activities that can process text, see:
-         https://developer.android.com/training/package-visibility and
-         https://developer.android.com/reference/android/content/Intent#ACTION_PROCESS_TEXT.
 
-         In particular, this is used by the Flutter engine in io.flutter.plugin.text.ProcessTextPlugin. -->
+    <!-- Package visibility -->
     <queries>
-        <intent>
-            <action android:name="android.intent.action.PROCESS_TEXT"/>
-            <data android:mimeType="text/plain"/>
-        </intent>
-        <!-- Voice navigation (speech_to_text): required on Android 11+ so the app
-             can discover the on-device speech recognition service. Without this,
-             speech recognition silently returns no results. -->
-        <intent>
-            <action android:name="android.speech.RecognitionService"/>
-        </intent>
-        <!-- Scanned payment QRs: required on Android 11+ so the app can DISCOVER
-             which UPI apps (Google Pay, PhonePe, Paytm, BHIM, …) are installed
-             and offer them in the payment picker. Without this, package
-             visibility hides them all and the picker silently comes up empty.
 
-             BOTH forms are needed. UPI apps declare their filter as
-             `scheme="upi" host="pay"`, and a queries entry carrying only the
-             scheme describes the URI `upi://` - which does NOT match a filter
-             that requires a host, so the query returns nothing. The
-             scheme+host entry is the one that actually matches; the
-             scheme-only entry is kept for apps that register the scheme
-             without a host. -->
+        <intent>
+            <action android:name="android.intent.action.PROCESS_TEXT" />
+            <data android:mimeType="text/plain" />
+        </intent>
+
+        <!-- Speech recognition -->
+        <intent>
+            <action android:name="android.speech.RecognitionService" />
+        </intent>
+
+        <!-- UPI payment apps -->
         <intent>
             <action android:name="android.intent.action.VIEW" />
-            <data android:scheme="upi" android:host="pay" />
+            <data
+                android:scheme="upi"
+                android:host="pay" />
         </intent>
+
         <intent>
             <action android:name="android.intent.action.VIEW" />
             <data android:scheme="upi" />
         </intent>
+
     </queries>
+
 </manifest>

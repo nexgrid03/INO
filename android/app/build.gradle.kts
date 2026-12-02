@@ -127,6 +127,15 @@ dependencies {
     coreLibraryDesugaring("com.android.tools:desugar_jdk_libs:2.1.5")
 }
 
+// document_scan 0.5.0 depends on org.opencv:opencv:4.11.0, whose bundled
+// libc++_shared.so is 4 KB-aligned and fails Google Play's 16 KB memory page
+// size requirement. Force 4.12.0 which ships 16 KB-aligned native libraries.
+configurations.all {
+    resolutionStrategy {
+        force("org.opencv:opencv:4.12.0")
+    }
+}
+
 flutter {
     source = "../.."
 }
