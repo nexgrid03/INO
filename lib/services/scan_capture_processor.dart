@@ -30,8 +30,9 @@ typedef NativeStillDetector = Future<List<Offset>?> Function(
 /// 2. Falls back to the active live preview outline only if still re-detection
 ///    yields no valid document quadrilateral.
 /// 3. Applies full-color 4-corner perspective correction & cropping (capped to
-///    [kMaxCaptureDimension]), or falls back cleanly to an EXIF-upright color
-///    JPEG when no document boundary exists.
+///    [kAndroidMaxCaptureDimension] on Android, [kMaxCaptureDimension] on iOS),
+///    or falls back cleanly to an EXIF-upright color JPEG when no document
+///    boundary exists.
 ///
 /// Filters remain strictly a user choice in the scanner UI.
 class ScanCaptureProcessor {
@@ -126,6 +127,8 @@ class ScanCaptureProcessor {
         : 'live_fallback';
 
     // 2) Apply full-color perspective correction & cropping.
+    final int targetMaxDim =
+        _isAndroid ? kAndroidMaxCaptureDimension : kMaxCaptureDimension;
     if (chosenCorners != null && chosenOffsets != null) {
       try {
         final cropped = await _processor
@@ -133,8 +136,8 @@ class ScanCaptureProcessor {
               input,
               chosenCorners,
               filter: ScanFilter.none,
-              output: const ScanOutputFormat.jpegAt(92),
-              maxDimension: kMaxCaptureDimension,
+              output: ScanOutputFormat.jpegAt(_isAndroid ? 95 : 92),
+              maxDimension: targetMaxDim,
               background: true,
             )
             .timeout(const Duration(seconds: 4), onTimeout: () => null);
@@ -149,8 +152,12 @@ class ScanCaptureProcessor {
         }
       } catch (_) {}
 
-      final rectified =
-          await DocumentCropService.rectify(capturePath, chosenOffsets);
+      final rectified = await DocumentCropService.rectify(
+        capturePath,
+        chosenOffsets,
+        maxDimension: targetMaxDim,
+        sharpen: _isAndroid,
+      );
       if (rectified != null) {
         sw.stop();
         developer.log(
@@ -163,7 +170,11 @@ class ScanCaptureProcessor {
 
     // 3) No valid document boundary — bake EXIF & cap resolution so preview,
     //    PDF and OCR never decode an uncapped full-sensor capture.
-    final out = await uprightJpeg(capturePath);
+    final out = await uprightJpeg(
+      capturePath,
+      maxDimension: targetMaxDim,
+      sharpen: _isAndroid,
+    );
     sw.stop();
     developer.log(
       '[perf.capture] stage=process branch=upright_fallback hadLiveOutline=$hadLiveOutline ms=${sw.elapsedMilliseconds}',
@@ -623,20 +634,24 @@ class ScanCaptureProcessor {
     return outPath;
   }
 
-  /// Ensures [path] is EXIF-upright and capped to [kMaxCaptureDimension]
+  /// Ensures [path] is EXIF-upright and capped to [maxDimension]
   /// (color JPEG). Skips pure-Dart decode/re-encode when the JPEG header
   /// confirms the image is already upright (`orientation == 1`) and within
-  /// [kMaxCaptureDimension].
-  static Future<String> uprightJpeg(String path) async {
+  /// [maxDimension].
+  static Future<String> uprightJpeg(
+    String path, {
+    int maxDimension = kMaxCaptureDimension,
+    bool sharpen = false,
+  }) async {
     final sw = Stopwatch()..start();
     final ext = DocumentFileService.extensionOf(path);
-    if (ext == 'jpg' || ext == 'jpeg') {
+    if (!sharpen && (ext == 'jpg' || ext == 'jpeg')) {
       final header = await DocumentFileService.inspectJpegHeader(File(path));
       if (header != null &&
           header.orientation == 1 &&
           header.width > 0 &&
           header.height > 0 &&
-          math.max(header.width, header.height) <= kMaxCaptureDimension) {
+          math.max(header.width, header.height) <= maxDimension) {
         sw.stop();
         developer.log(
           '[perf.capture] stage=upright_jpeg skipped=true reason=already_upright_capped w=${header.width} h=${header.height} ms=${sw.elapsedMilliseconds}',
@@ -647,7 +662,7 @@ class ScanCaptureProcessor {
     }
 
     final result = await Isolate.run(
-      () => _uprightJpegSync(path, kMaxCaptureDimension),
+      () => _uprightJpegSync(path, maxDimension, sharpen),
     );
     sw.stop();
     developer.log(
@@ -660,6 +675,7 @@ class ScanCaptureProcessor {
   static Future<({String path, int width, int height})> _uprightJpegSync(
     String path,
     int maxDim,
+    bool sharpen,
   ) async {
     try {
       final bytes = await File(path).readAsBytes();
@@ -672,20 +688,28 @@ class ScanCaptureProcessor {
             ? img.copyResize(
                 decoded,
                 width: maxDim,
-                interpolation: img.Interpolation.average,
+                interpolation: img.Interpolation.cubic,
               )
             : img.copyResize(
                 decoded,
                 height: maxDim,
-                interpolation: img.Interpolation.average,
+                interpolation: img.Interpolation.cubic,
               );
+      }
+      if (sharpen) {
+        decoded = img.convolution(
+          decoded,
+          filter: const [0, -1, 0, -1, 12, -1, 0, -1, 0],
+          div: 8,
+        );
       }
       if (decoded.numChannels < 3) {
         decoded = decoded.convert(numChannels: 3);
       }
       final outPath =
           '${File(path).parent.path}/ino_upright_${DateTime.now().microsecondsSinceEpoch}.jpg';
-      await File(outPath).writeAsBytes(img.encodeJpg(decoded, quality: 92));
+      await File(outPath)
+          .writeAsBytes(img.encodeJpg(decoded, quality: sharpen ? 95 : 92));
       return (path: outPath, width: decoded.width, height: decoded.height);
     } catch (_) {
       return (path: path, width: 0, height: 0);

@@ -4,6 +4,7 @@ import 'package:flutter/services.dart';
 import '../../l10n/app_localizations.dart';
 import '../../models/expense_models.dart';
 import '../scan/document_crop_editor.dart';
+import '../scan/scanner_screen.dart';
 import '../../services/camera_permission_service.dart';
 import '../../services/expense_store.dart';
 import '../../services/gallery_import_service.dart';
@@ -177,8 +178,8 @@ class _AddExpenseScreenState extends State<AddExpenseScreen> {
             const SizedBox(height: AppSpacing.sm),
             ListTile(
               leading:
-                  Icon(Icons.photo_camera_rounded, color: AppColors.primaryGreen),
-              title: Text(l10n.t('camera')),
+                  Icon(Icons.document_scanner_rounded, color: AppColors.primaryGreen),
+              title: Text(l10n.t('scanDocument')),
               subtitle: Text(l10n.t('snapReceiptSubtitle')),
               onTap: () => Navigator.of(context).pop('camera'),
             ),
@@ -230,15 +231,52 @@ class _AddExpenseScreenState extends State<AddExpenseScreen> {
           }
           return;
         }
-        final path = await GalleryImportService.instance.captureFromCamera();
-        if (path != null && mounted) {
-          final cropped = await DocumentCropEditor.openOrKeep(context, path);
-          if (!mounted) return;
+        if (!mounted) return;
+        String? finalPath;
+        List<String>? scannedPages;
+        await Navigator.of(context).push(
+          MaterialPageRoute(
+            builder: (ctx) => ScannerScreen(
+              onClose: () {
+                if (ctx.mounted && Navigator.of(ctx).canPop()) {
+                  Navigator.of(ctx).pop();
+                }
+              },
+              onCaptured: (p) {
+                finalPath = p;
+                if (ctx.mounted && Navigator.of(ctx).canPop()) {
+                  Navigator.of(ctx).pop();
+                }
+              },
+              onCompleted: (pdfPath, pages) {
+                finalPath = pdfPath;
+                scannedPages = pages;
+                if (ctx.mounted && Navigator.of(ctx).canPop()) {
+                  Navigator.of(ctx).pop();
+                }
+              },
+            ),
+          ),
+        );
+        if (finalPath != null && mounted) {
+          final isMulti = (scannedPages != null && scannedPages!.length > 1);
+          final isPdf = finalPath!.toLowerCase().endsWith('.pdf') && isMulti;
+          final receiptFile = isPdf
+              ? finalPath!
+              : ((scannedPages != null && scannedPages!.isNotEmpty)
+                  ? scannedPages!.first
+                  : finalPath!);
+          final ocrImage = (scannedPages != null && scannedPages!.isNotEmpty)
+              ? scannedPages!.first
+              : (receiptFile.toLowerCase().endsWith('.pdf') ? null : receiptFile);
+
           setState(() {
-            _receiptPath = cropped;
-            _receiptIsPdf = false;
+            _receiptPath = receiptFile;
+            _receiptIsPdf = receiptFile.toLowerCase().endsWith('.pdf');
           });
-          await _runOcr(cropped);
+          if (ocrImage != null) {
+            await _runOcr(ocrImage);
+          }
         }
       } else if (choice == 'image') {
         final access = await CameraPermissionService.instance.requestPhotos();

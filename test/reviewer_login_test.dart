@@ -18,6 +18,7 @@ void main() {
         theme: AppTheme.light,
         home: child,
       );
+      
 
   group('Apple Reviewer Login Tests', () {
     test('isReviewerIdentifier identifies reviewer and demo accounts correctly', () {

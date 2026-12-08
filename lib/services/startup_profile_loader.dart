@@ -271,7 +271,17 @@ class StartupProfileLoader {
     final authUserId = session.userId;
     _log('profile.fetch.start');
     try {
-      final fresh = await _fetchProfile(authUserId);
+      final Future<UserProfile?> fetchOp = _fetchProfile(authUserId);
+      final UserProfile? fresh;
+      if (cached != null && cached.authUserId == authUserId) {
+        // Fast-path for returning users: if cached profile is available locally,
+        // bound initial startup network latency to 2.5s. If the network is slow or
+        // laggy, fall back to cached profile immediately to load the app quickly,
+        // while the background fetch updates the cache.
+        fresh = await fetchOp.timeout(const Duration(milliseconds: 2500));
+      } else {
+        fresh = await fetchOp;
+      }
       if (fresh == null) {
         _log('profile.fetch.empty');
         _log('profile.recovery.start');

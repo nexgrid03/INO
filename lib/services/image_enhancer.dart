@@ -153,30 +153,37 @@ class ImageEnhancer {
     }
   }
 
-  /// Downscales (≤[_kMaxDim]) and re-encodes [path] as a compact JPEG suitable
-  /// for embedding in a PDF page. Returns the optimized sibling path, or the
+  /// Downscales (≤[maxDim]) and re-encodes [path] as a JPEG suitable for
+  /// embedding in a PDF page. Returns the optimized sibling path, or the
   /// original on failure. Runs in a background isolate.
-  static Future<String> optimizeForPdf(String path) async {
-    final sized = await optimizeForPdfSized(path);
+  static Future<String> optimizeForPdf(
+    String path, {
+    int maxDim = _kMaxDim,
+    int quality = 90,
+  }) async {
+    final sized =
+        await optimizeForPdfSized(path, maxDim: maxDim, quality: quality);
     return sized.path;
   }
 
   /// Same as [optimizeForPdf] but also returns pixel size so callers can skip
   /// a second full JPEG decode (e.g. PDF page orientation).
   static Future<({String path, int width, int height})> optimizeForPdfSized(
-    String path,
-  ) =>
-      Isolate.run(() => _optimizeForPdfSizedSync(path));
+    String path, {
+    int maxDim = _kMaxDim,
+    int quality = 90,
+  }) =>
+      Isolate.run(() => _optimizeForPdfSizedSync(path, maxDim, quality));
 
   static Future<({String path, int width, int height})>
-      _optimizeForPdfSizedSync(String path) async {
+      _optimizeForPdfSizedSync(String path, int maxDim, int quality) async {
     try {
       final bytes = await File(path).readAsBytes();
       var im = img.decodeImage(bytes);
       if (im == null) return (path: path, width: 0, height: 0);
       im = img.bakeOrientation(im);
-      im = _capLongestSide(im, _kMaxDim);
-      final out = await _writeJpg(path, im, 'pdfpage', 82);
+      im = _capLongestSide(im, maxDim);
+      final out = await _writeJpg(path, im, 'pdfpage', quality);
       return (path: out, width: im.width, height: im.height);
     } catch (_) {
       return (path: path, width: 0, height: 0);

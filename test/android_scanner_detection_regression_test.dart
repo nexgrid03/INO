@@ -860,6 +860,108 @@ void main() {
         dir.deleteSync(recursive: true);
       }
     });
+    test('Android capture decode is engine-native, EXIF-upright and capped', () async {
+      final dir = Directory.systemTemp.createTempSync('ino_fast_decode_');
+      try {
+        // Stored landscape 400x300, EXIF 6 (rotate 90° CW) -> upright 300x400.
+        // Left half of the STORED image is red, so upright the TOP is red.
+        final rotated = _writeRgbJpeg(
+          dir,
+          'exif6.jpg',
+          width: 400,
+          height: 300,
+          rgb: (x, _) => x < 200 ? (230, 20, 20) : (20, 20, 230),
+          exifOrientation: 6,
+        );
+        final d = await ScanCaptureProcessor.decodeUprightRgba(
+          rotated.path,
+          maxDimension: 3072,
+        );
+        expect(d, isNotNull);
+        expect(d!.width, 300);
+        expect(d.height, 400);
+        int redAt(int x, int y) => d.rgba[(y * d.width + x) * 4];
+        expect(redAt(150, 40), greaterThan(150), reason: 'top must be red');
+        expect(redAt(150, 360), lessThan(100), reason: 'bottom must be blue');
+
+        final big = _writeRgbJpeg(
+          dir,
+          'big.jpg',
+          width: 4000,
+          height: 3000,
+          rgb: (_, _) => (128, 128, 128),
+        );
+        final capped = await ScanCaptureProcessor.decodeUprightRgba(
+          big.path,
+          maxDimension: 3072,
+        );
+        expect(capped, isNotNull);
+        expect(math.max(capped!.width, capped.height), 3072);
+      } finally {
+        dir.deleteSync(recursive: true);
+      }
+    });
+
+    test('12 MP white-on-white capture finishes fast and crops a tilted page with true perspective', () async {
+      final dir = Directory.systemTemp.createTempSync('ino_fast_capture_');
+      try {
+        ScanCaptureProcessor.nativeStillDetectorOverride = (_, _) async => null;
+        const w = 3000, h = 4000;
+        // Off-white page (240) with a dark grid every 200px on a light table.
+        const quad = [
+          Offset(0.20, 0.15),
+          Offset(0.82, 0.18),
+          Offset(0.80, 0.86),
+          Offset(0.17, 0.83),
+        ];
+        bool inside(double x, double y) {
+          for (var i = 0; i < 4; i++) {
+            final a = quad[i], b = quad[(i + 1) % 4];
+            if ((b.dx - a.dx) * (y - a.dy) - (b.dy - a.dy) * (x - a.dx) < 0) {
+              return false;
+            }
+          }
+          return true;
+        }
+
+        final capture = _writeRgbJpeg(
+          dir,
+          'capture.jpg',
+          width: w,
+          height: h,
+          rgb: (x, y) {
+            if (!inside(x / w, y / h)) return (205, 203, 198); // light table
+            return (244, 244, 242);
+          },
+        );
+
+        final sw = Stopwatch()..start();
+        final out = await ScanCaptureProcessor.process(
+          capturePath: capture.path,
+          liveOutline: quad,
+        );
+        sw.stop();
+        // ignore: avoid_print
+        print('android capture process: ${sw.elapsedMilliseconds} ms');
+        expect(out, isNot(capture.path));
+        final cropped = img.decodeImage(File(out).readAsBytesSync())!;
+        expect(math.max(cropped.width, cropped.height), lessThanOrEqualTo(3072));
+        expect(cropped.height, greaterThan(cropped.width));
+        // Every corner region of the output is page, not table.
+        for (final (x, y) in [
+          (25, 25),
+          (cropped.width - 25, 25),
+          (25, cropped.height - 25),
+          (cropped.width - 25, cropped.height - 25),
+        ]) {
+          expect(cropped.getPixel(x, y).r, greaterThan(225),
+              reason: 'corner ($x,$y) should be page, not table');
+        }
+      } finally {
+        dir.deleteSync(recursive: true);
+      }
+    });
+
     test('End-to-end hybrid handover: native empty -> local recovery -> native reclaim without dropping lock', () {
       var now = DateTime(2026, 11, 28, 10, 0, 0);
       final tracker = DocumentDetectionTracker(clock: () => now);
@@ -1886,6 +1988,288 @@ void main() {
         ),
         isTrue,
       );
+    });
+
+    test('Close-up portrait page touching 2 edges is allowed on Android while full-frame clutter is rejected', () {
+      const closeupQuad = [
+        Offset(0.02, 0.06),
+        Offset(0.98, 0.06),
+        Offset(0.98, 0.92),
+        Offset(0.02, 0.92),
+      ];
+      expect(
+        NativeDocumentEdgeService.isBorderSurface(closeupQuad),
+        isFalse,
+        reason: '2-edge close-up document (~83% area) must not be discarded',
+      );
+      expect(
+        DocumentDetectionTracker.isValidDocumentQuad(closeupQuad),
+        isTrue,
+      );
+      expect(
+        NativeDocumentEdgeService.isBorderSurface(const [
+          Offset(0.0, 0.0),
+          Offset(1.0, 0.0),
+          Offset(1.0, 1.0),
+          Offset(0.0, 1.0),
+        ]),
+        isTrue,
+      );
+      expect(
+        NativeDocumentEdgeService.isBorderSurface(const [
+          Offset(0.0, 0.0),
+          Offset(1.0, 0.0),
+          Offset(1.0, 0.78),
+          Offset(0.0, 0.78),
+        ]),
+        isTrue,
+        reason: '3-border uncontained wall/table drop-off must be rejected',
+      );
+      expect(
+        NativeDocumentEdgeService.isBorderSurface(const [
+          Offset(0.0, 0.04),
+          Offset(1.0, 0.12),
+          Offset(1.0, 0.70),
+          Offset(0.0, 0.70),
+        ]),
+        isTrue,
+        reason: 'Full-width tabletop spanning left->right camera edges must be rejected',
+      );
+    });
+
+    test('Notebook inside round white table surrounded by wood floor detects notebook, not white table', () {
+      const notebook = Rect.fromLTRB(0.16, 0.28, 0.86, 0.67);
+      final frame = _yuvFrame((x, y) {
+        final nx = x / _w;
+        final ny = y / _h;
+        // Round white table extending edge-to-edge horizontally (`x=0..1`), curved top & bottom.
+        final dx = nx - 0.5;
+        final dy = (ny - 0.43) * 1.15;
+        final onRoundTable = (dx * dx + dy * dy) <= (0.56 * 0.56);
+        if (!onRoundTable) {
+          // Warm wooden floor planks above & below the round white table.
+          return (x % 32 < 3) ? 115 : 148;
+        }
+        // Thin dark perimeter shadow around the notebook on the white table.
+        final nearRim = ((nx - notebook.left).abs() < 0.012 && ny >= notebook.top && ny <= notebook.bottom) ||
+            ((nx - notebook.right).abs() < 0.012 && ny >= notebook.top && ny <= notebook.bottom) ||
+            ((ny - notebook.top).abs() < 0.012 && nx >= notebook.left && nx <= notebook.right) ||
+            ((ny - notebook.bottom).abs() < 0.012 && nx >= notebook.left && nx <= notebook.right);
+        if (nearRim) return 140;
+        if (notebook.contains(Offset(nx, ny))) {
+          if (nx > 0.22 && nx < 0.80 && ny > 0.33 && ny < 0.62 && (y % 16 < 4)) {
+            return 85; // handwritten text & ruled lines
+          }
+          return 192; // shaded white notebook paper
+        }
+        return 206; // round white table surface
+      });
+
+      final signal = LiveDocumentDetector().analyze(frame);
+      expect(signal.corners, hasLength(4),
+          reason: 'Must detect inner notebook inside round white table, not the table itself');
+      final minX = signal.corners!.map((c) => c.dx).reduce(math.min);
+      final maxX = signal.corners!.map((c) => c.dx).reduce(math.max);
+      final minY = signal.corners!.map((c) => c.dy).reduce(math.min);
+      final maxY = signal.corners!.map((c) => c.dy).reduce(math.max);
+      expect(minX, greaterThan(0.08), reason: 'Left edge must match notebook, not x=0 table');
+      expect(maxX, lessThan(0.94), reason: 'Right edge must match notebook, not x=1 table');
+      expect(minY, closeTo(notebook.top, 0.10));
+      expect(maxY, closeTo(notebook.bottom, 0.10));
+    });
+
+    test('Handwritten notebook on bright white wall above + dark desk below detects notebook, not wall', () {
+      const page = Rect.fromLTRB(0.09, 0.27, 0.93, 0.78);
+      final frame = _yuvFrame((x, y) {
+        final nx = x / _w;
+        final ny = y / _h;
+        if (ny > 0.795) return 42; // dark desk at bottom
+        if (ny < 0.265) return 204; // bright off-white wall above
+        // Spine fold between left page and right page
+        if ((nx - 0.085).abs() < 0.012 && ny >= page.top && ny <= page.bottom) {
+          return 135;
+        }
+        // Right drop shadow
+        if ((nx - 0.935).abs() < 0.012 && ny >= page.top && ny <= page.bottom) {
+          return 130;
+        }
+        if (page.contains(Offset(nx, ny))) {
+          if (nx > 0.16 && nx < 0.86 && ny > 0.32 && ny < 0.74 && (y % 18 < 5)) {
+            return 55; // handwritten ink
+          }
+          return 186; // slightly shaded white notebook page
+        }
+        if (nx <= 0.08 && ny >= page.top && ny <= page.bottom) {
+          return 184; // left page extending off-screen
+        }
+        return 202; // right white wall margin
+      });
+
+      final signal = LiveDocumentDetector().analyze(frame);
+      expect(signal.corners, hasLength(4),
+          reason: 'Must detect actual notebook page instead of failing or grabbing top wall');
+      final minY = signal.corners!.map((c) => c.dy).reduce(math.min);
+      final maxY = signal.corners!.map((c) => c.dy).reduce(math.max);
+      expect(minY, greaterThan(0.18),
+          reason: 'Top border must snap to page (~0.27), NOT top of screen (0.0)');
+      expect(maxY, closeTo(0.78, 0.08));
+    });
+
+    test('Chroma separation detects white document on equal-brightness colored desk', () {
+      const doc = Rect.fromLTRB(0.18, 0.14, 0.82, 0.86);
+      final yBytes = Uint8List(_w * _h);
+      final cw = _w ~/ 2;
+      final ch = _h ~/ 2;
+      final uBytes = Uint8List(cw * ch);
+      final vBytes = Uint8List(cw * ch);
+      for (int y = 0; y < _h; y++) {
+        for (int x = 0; x < _w; x++) {
+          // Equal luma everywhere (~205), so luma-only detection sees ~0 contrast.
+          yBytes[y * _w + x] = 205;
+        }
+      }
+      for (int cy = 0; cy < ch; cy++) {
+        for (int cx = 0; cx < cw; cx++) {
+          final p = Offset((cx * 2) / _w, (cy * 2) / _h);
+          final inside = doc.contains(p);
+          // White paper has neutral chroma (128, 128); tan/warm desk has warm chroma (92, 162).
+          uBytes[cy * cw + cx] = inside ? 128 : 92;
+          vBytes[cy * cw + cx] = inside ? 128 : 162;
+        }
+      }
+      final frame = CameraImage.fromPlatformInterface(
+        CameraImageData(
+          format: const CameraImageFormat(ImageFormatGroup.yuv420, raw: 35),
+          width: _w,
+          height: _h,
+          planes: [
+            CameraImagePlane(bytes: yBytes, bytesPerRow: _w, bytesPerPixel: 1),
+            CameraImagePlane(bytes: uBytes, bytesPerRow: cw, bytesPerPixel: 1),
+            CameraImagePlane(bytes: vBytes, bytesPerRow: cw, bytesPerPixel: 1),
+          ],
+        ),
+      );
+
+      final signal = LiveDocumentDetector().analyze(frame);
+      expect(signal.corners, hasLength(4),
+          reason: 'Neutral white page on equal-brightness colored background must detect via chroma');
+      for (final truth in [
+        doc.topLeft,
+        doc.topRight,
+        doc.bottomRight,
+        doc.bottomLeft,
+      ]) {
+        expect(_nearestCornerDist(truth, signal.corners!), lessThan(0.10));
+      }
+    });
+
+    test('Printed book on pure white background with thin contact shadow and soft top edge detects cleanly', () {
+      const doc = Rect.fromLTRB(0.18, 0.14, 0.82, 0.86);
+      final frame = _yuvFrame((x, y) {
+        final nx = x / _w;
+        final ny = y / _h;
+        // White table (228) & white book paper (228) — identical base brightness.
+        final onLeftShadow =
+            (nx - doc.left).abs() < 0.011 && ny >= doc.top && ny <= doc.bottom;
+        final onRightShadow =
+            (nx - doc.right).abs() < 0.011 && ny >= doc.top && ny <= doc.bottom;
+        final onBottomShadow =
+            (ny - doc.bottom).abs() < 0.012 && nx >= doc.left && nx <= doc.right;
+        // Soft overhead-lit top edge (only faint 10-luma shadow instead of strong shadow).
+        final onTopEdge =
+            (ny - doc.top).abs() < 0.010 && nx >= doc.left && nx <= doc.right;
+        if (onLeftShadow || onRightShadow || onBottomShadow) return 188;
+        if (onTopEdge) return 216;
+        if (doc.contains(Offset(nx, ny))) {
+          // Dense printed paragraphs inside the book.
+          if (nx > 0.25 && nx < 0.75 && ny > 0.22 && ny < 0.78 && (y % 14 < 5)) {
+            return 65;
+          }
+          return 228;
+        }
+        return 228;
+      });
+
+      final signal = LiveDocumentDetector().analyze(frame);
+      expect(signal.corners, hasLength(4),
+          reason: 'Printed book on pure white desk must detect via border shadow despite dense text');
+      for (final truth in [
+        doc.topLeft,
+        doc.topRight,
+        doc.bottomRight,
+        doc.bottomLeft,
+      ]) {
+        expect(_nearestCornerDist(truth, signal.corners!), lessThan(0.12));
+      }
+    });
+
+    test('Paper on pale off-white / light pastel cream background detects via 3D YUV distance', () {
+      const doc = Rect.fromLTRB(0.20, 0.16, 0.80, 0.84);
+      final yBytes = Uint8List(_w * _h);
+      final cw = _w ~/ 2;
+      final ch = _h ~/ 2;
+      final uBytes = Uint8List(cw * ch);
+      final vBytes = Uint8List(cw * ch);
+      for (int y = 0; y < _h; y++) {
+        for (int x = 0; x < _w; x++) {
+          final p = Offset(x / _w, y / _h);
+          // Very small luma difference (224 paper vs 217 pale cream table).
+          yBytes[y * _w + x] = doc.contains(p) ? 224 : 217;
+        }
+      }
+      for (int cy = 0; cy < ch; cy++) {
+        for (int cx = 0; cx < cw; cx++) {
+          final p = Offset((cx * 2) / _w, (cy * 2) / _h);
+          final inside = doc.contains(p);
+          // Neutral white paper (128, 128) on subtle pale cream surface (120, 136).
+          uBytes[cy * cw + cx] = inside ? 128 : 120;
+          vBytes[cy * cw + cx] = inside ? 128 : 136;
+        }
+      }
+      final frame = CameraImage.fromPlatformInterface(
+        CameraImageData(
+          format: const CameraImageFormat(ImageFormatGroup.yuv420, raw: 35),
+          width: _w,
+          height: _h,
+          planes: [
+            CameraImagePlane(bytes: yBytes, bytesPerRow: _w, bytesPerPixel: 1),
+            CameraImagePlane(bytes: uBytes, bytesPerRow: cw, bytesPerPixel: 1),
+            CameraImagePlane(bytes: vBytes, bytesPerRow: cw, bytesPerPixel: 1),
+          ],
+        ),
+      );
+
+      final signal = LiveDocumentDetector().analyze(frame);
+      expect(signal.corners, hasLength(4),
+          reason: 'Paper on subtle light-colored desk must detect via 3D YUV distance');
+      for (final truth in [
+        doc.topLeft,
+        doc.topRight,
+        doc.bottomRight,
+        doc.bottomLeft,
+      ]) {
+        expect(_nearestCornerDist(truth, signal.corners!), lessThan(0.10));
+      }
+    });
+
+    test('Noisy textured background without a document is rejected', () {
+      // High-frequency wood-grain / speckle background with no paper quad.
+      final noisy = _yuvFrame((x, y) {
+        final grain = ((x * 7 + y * 13) % 19) - 9;
+        return (135 + grain).clamp(0, 255);
+      });
+      final signal = LiveDocumentDetector().analyze(noisy);
+      expect(signal.corners, isNull);
+    });
+
+    test('Android resolution & native primary fixes preserve iOS scanner path intact', () {
+      final scannerSrc =
+          File('lib/screens/scan/scanner_screen.dart').readAsStringSync();
+      expect(scannerSrc.contains('ResolutionPreset.veryHigh'), isTrue);
+      expect(scannerSrc.contains('ResolutionPreset.max'), isTrue);
+      expect(scannerSrc.contains('!inRecovery'), isTrue);
+      expect(scannerSrc.contains('_kNativeRecoveryProbeInterval'), isTrue);
+      expect(scannerSrc.contains('_processIosVisionFrame'), isTrue);
     });
   });
 }

@@ -139,6 +139,11 @@ class _ScannerScreenState extends State<ScannerScreen>
   _Phase _phase = _Phase.initializing;
 
   ScannerState _state = ScannerState.idle;
+  bool _isAutoMode = true;
+  bool _autoCaptureLatched = false;
+  DateTime? _lastAutoCaptureAt;
+  List<Offset>? _lastAutoCapturedCorners;
+  int _absentFramesSinceAuto = 0;
   bool _captureInFlight = false; // ensures one shutter tap = strictly one capture
   bool _cropping = false;
   bool _buildingPdf = false;
@@ -437,7 +442,7 @@ class _ScannerScreenState extends State<ScannerScreen>
         _cameraTeardownStarted) {
       return;
     }
-    _resetDetectionState();
+    _resetDetectionState(preserveCaptureLatch: preserveCaptureLatch);
     _detectionStartedAt = DateTime.now();
     _lastNativeEventAt = null;
     _lastNativeProbeAt = null;
@@ -493,7 +498,7 @@ class _ScannerScreenState extends State<ScannerScreen>
     }
   }
 
-  void _resetDetectionState() {
+  void _resetDetectionState({bool preserveCaptureLatch = false}) {
     _docCorners.value = null;
     _lastStableCorners = null;
     _lastFocusPoint = null;
@@ -501,6 +506,11 @@ class _ScannerScreenState extends State<ScannerScreen>
     _nativeDisagreeStreak = 0;
     _lastBlurry = false;
     _lastPoorLighting = false;
+    if (!preserveCaptureLatch) {
+      _autoCaptureLatched = false;
+      _lastAutoCapturedCorners = null;
+      _absentFramesSinceAuto = 0;
+    }
     _tracker.reset();
     _localDetector.reset();
     _nativeEdges.resetStabilizer();
@@ -620,9 +630,34 @@ class _ScannerScreenState extends State<ScannerScreen>
       _docCorners.value = decision.corners;
       _lastStableCorners = decision.corners;
       _meterOnDocumentThrottled();
+      if (_autoCaptureLatched) {
+        _absentFramesSinceAuto = 0;
+        if (_lastAutoCapturedCorners != null && decision.corners != null) {
+          final aligned = DocumentDetectionTracker.alignCorners(
+            _lastAutoCapturedCorners!,
+            decision.corners!,
+          );
+          if (DocumentDetectionTracker.meanDistance(
+                _lastAutoCapturedCorners!,
+                aligned,
+              ) >=
+              0.11) {
+            _autoCaptureLatched = false;
+            _lastAutoCapturedCorners = null;
+          }
+        }
+      }
     } else {
       _docCorners.value = null;
       _lastStableCorners = null;
+      if (_autoCaptureLatched) {
+        _absentFramesSinceAuto++;
+        if (_absentFramesSinceAuto >= 4) {
+          _autoCaptureLatched = false;
+          _lastAutoCapturedCorners = null;
+          _absentFramesSinceAuto = 0;
+        }
+      }
     }
 
     if (_state != decision.state) {
@@ -791,7 +826,8 @@ class _ScannerScreenState extends State<ScannerScreen>
           _nativeEmptyStreak >= _kNativeEmptyBeforeRecovery || nativeSilent;
 
       if (!inRecovery) {
-        // Primary native OpenCV path — do not run Dart fallback on every frame.
+        // Primary native OpenCV path — keeps native edge detection first-class
+        // across complex/textured backgrounds without local-detector lock-out.
         _nativeEdges.pushFrame(
           image,
           sensorOrientation: sensorOrientation,
@@ -858,7 +894,6 @@ class _ScannerScreenState extends State<ScannerScreen>
         appliedRotationDegrees: rotDeg,
       );
     }
-
     _applyTrackingDecision(_tracker.addReading(reading));
   }
 
@@ -933,7 +968,6 @@ class _ScannerScreenState extends State<ScannerScreen>
         _meterOnDocumentThrottled();
       }
     } else if (next == ScannerState.readyToScan) {
-      // Visual alignment confirmation + AF metering only; capture is strictly manual.
       HapticFeedback.lightImpact();
       if (isIOS) {
         unawaited(_meterOnDocument());
@@ -1059,7 +1093,7 @@ class _ScannerScreenState extends State<ScannerScreen>
         _ => AppLocalizations.of(context).t('off'),
       };
 
-  Future<void> _capturePressed() async {
+  Future<void> _capturePressed({bool isAutoTrigger = false}) async {
     final controller = _controller;
     if (_captureInFlight ||
         _phase != _Phase.ready ||
@@ -1070,9 +1104,6 @@ class _ScannerScreenState extends State<ScannerScreen>
       return;
     }
 
-    _captureInFlight = true;
-    final totalSw = Stopwatch()..start();
-    final stageSw = Stopwatch()..start();
     final isIOS = !kIsWeb && defaultTargetPlatform == TargetPlatform.iOS;
 
     // Freeze the currently detected border (only while detection is actively
@@ -1086,6 +1117,20 @@ class _ScannerScreenState extends State<ScannerScreen>
           )
         : const <Offset>[];
     final captureOutline = outline.length == 4 ? outline : null;
+    if (isIOS && isAutoTrigger && captureOutline == null) {
+      return;
+    }
+
+    _captureInFlight = true;
+    _autoCaptureLatched = true;
+    _lastAutoCaptureAt = DateTime.now();
+    _lastAutoCapturedCorners = captureOutline != null
+        ? List<Offset>.unmodifiable(captureOutline)
+        : null;
+    _absentFramesSinceAuto = 0;
+
+    final totalSw = Stopwatch()..start();
+    final stageSw = Stopwatch()..start();
     HapticFeedback.mediumImpact();
     if (captureOutline != null) {
       _docCorners.value = captureOutline;
@@ -1780,22 +1825,26 @@ class _ScannerScreenState extends State<ScannerScreen>
 
   String _statusBubbleText(AppLocalizations l10n) {
     if (_state == ScannerState.capturing) {
-      return 'Capturing…';
+      return 'Scanning... hold steady';
     }
     if (_state == ScannerState.success) {
       return 'Page captured';
     }
     if (_state == ScannerState.readyToScan) {
-      return 'Document aligned • Tap shutter to capture';
+      return _isAutoMode
+          ? 'Scanning... hold steady'
+          : 'Hold steady to capture';
     }
     if (_state == ScannerState.documentDetected) {
       if (_lastPoorLighting) {
-        return 'Adjust lighting and tap shutter';
+        return 'Adjust lighting and hold steady';
       }
       if (_lastBlurry) {
-        return 'Hold steady and tap shutter';
+        return 'Focusing... hold steady';
       }
-      return 'Document detected • Tap shutter to capture';
+      return _isAutoMode
+          ? 'Scanning... hold steady'
+          : 'Document detected • Tap shutter to capture';
     }
     if (_scannedPages.isNotEmpty) {
       return '${_scannedPages.length} ${_scannedPages.length == 1 ? 'page' : 'pages'} scanned • Position next page or tap Done';
@@ -1908,20 +1957,37 @@ class _ScannerScreenState extends State<ScannerScreen>
                   ),
                 ),
                 padding: EdgeInsets.fromLTRB(24, 20, 24, bottomInset > 0 ? bottomInset + 10 : 26),
-                child: ScanControls(
-                  onGallery: _galleryPressed,
-                  onCapture: _capturePressed,
-                  onToggleFlash: _cycleFlash,
-                  flashIcon: _flashIcon,
-                  flashLabel: _flashLabel,
-                  flashActive: _flash != 0,
-                  captureState: _captureButtonState,
-                  scannedPages: _scannedPages,
-                  onTapThumbnail: _showPagesManager,
-                  onRetake: _retakeLastPage,
-                  onFinishScanning: _finishScanning,
-                  onToggleFilter: _showFilterSelector,
-                  activeFilter: _activeFilter,
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    ScanControls(
+                      onGallery: _galleryPressed,
+                      onCapture: _capturePressed,
+                      onToggleFlash: _cycleFlash,
+                      flashIcon: _flashIcon,
+                      flashLabel: _flashLabel,
+                      flashActive: _flash != 0,
+                      captureState: _captureButtonState,
+                      scannedPages: _scannedPages,
+                      onTapThumbnail: _showPagesManager,
+                      onRetake: _retakeLastPage,
+                      onFinishScanning: _finishScanning,
+                      onToggleFilter: _showFilterSelector,
+                      activeFilter: _activeFilter,
+                    ),
+                    const SizedBox(height: 16),
+                    _AutoManualToggle(
+                      isAuto: _isAutoMode,
+                      onChanged: (isAuto) => setState(() {
+                        _isAutoMode = isAuto;
+                        if (!isAuto) {
+                          _autoCaptureLatched = false;
+                          _lastAutoCapturedCorners = null;
+                          _absentFramesSinceAuto = 0;
+                        }
+                      }),
+                    ),
+                  ],
                 ),
               ),
             ),
@@ -2157,6 +2223,71 @@ class _PageSavedToast extends StatelessWidget {
               ),
             ),
           ],
+        ),
+      ),
+    );
+  }
+}
+
+class _AutoManualToggle extends StatelessWidget {
+  const _AutoManualToggle({
+    required this.isAuto,
+    required this.onChanged,
+  });
+
+  final bool isAuto;
+  final ValueChanged<bool> onChanged;
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      height: 38,
+      padding: const EdgeInsets.all(3),
+      decoration: BoxDecoration(
+        color: const Color(0xFF242B35),
+        borderRadius: BorderRadius.circular(20),
+      ),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          _buildSegment(
+            label: 'Manual',
+            active: !isAuto,
+            onTap: () => onChanged(false),
+          ),
+          _buildSegment(
+            label: 'Auto capture',
+            active: isAuto,
+            onTap: () => onChanged(true),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildSegment({
+    required String label,
+    required bool active,
+    required VoidCallback onTap,
+  }) {
+    return GestureDetector(
+      onTap: onTap,
+      behavior: HitTestBehavior.opaque,
+      child: AnimatedContainer(
+        duration: const Duration(milliseconds: 200),
+        curve: Curves.easeOutCubic,
+        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 6),
+        decoration: BoxDecoration(
+          color: active ? ScanColors.accent : Colors.transparent,
+          borderRadius: BorderRadius.circular(17),
+        ),
+        child: Text(
+          label,
+          style: TextStyle(
+            color: Colors.white,
+            fontSize: 12,
+            fontWeight: active ? FontWeight.w700 : FontWeight.w500,
+          ),
         ),
       ),
     );

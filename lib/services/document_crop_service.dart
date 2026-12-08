@@ -27,17 +27,28 @@ class DocumentCropService {
 
   /// [corners] are normalized (0..1) in image space, ordered TL, TR, BR, BL.
   /// Returns the new file path, or null on failure.
-  static Future<String?> rectify(String srcPath, List<Offset> corners) {
+  static Future<String?> rectify(
+    String srcPath,
+    List<Offset> corners, {
+    int maxDimension = _kMaxDim,
+    bool sharpen = false,
+  }) {
     if (corners.length != 4) return Future.value(null);
     // Pass plain doubles (guaranteed isolate-sendable) instead of Offsets.
     final flat = <double>[
       for (final c in corners) ...[c.dx, c.dy],
     ];
-    return Isolate.run(() => _rectifySync(srcPath, flat));
+    return Isolate.run(
+      () => _rectifySync(srcPath, flat, maxDimension, sharpen),
+    );
   }
 
   static Future<String?> _rectifySync(
-      String srcPath, List<double> flat) async {
+    String srcPath,
+    List<double> flat,
+    int maxDimension,
+    bool sharpen,
+  ) async {
     try {
       final bytes = await File(srcPath).readAsBytes();
       var src = img.decodeImage(bytes);
@@ -53,13 +64,14 @@ class DocumentCropService {
 
       // Cap the working resolution so the rectified destination buffer stays
       // bounded (aspect preserved; normalized corners are resolution-agnostic).
+      final capDim = math.max(64, maxDimension);
       final longest = math.max(src.width, src.height);
-      if (longest > _kMaxDim) {
+      if (longest > capDim) {
         src = src.width >= src.height
             ? img.copyResize(src,
-                width: _kMaxDim, interpolation: img.Interpolation.average)
+                width: capDim, interpolation: img.Interpolation.cubic)
             : img.copyResize(src,
-                height: _kMaxDim, interpolation: img.Interpolation.average);
+                height: capDim, interpolation: img.Interpolation.cubic);
       }
 
       final w = src.width;
@@ -82,12 +94,12 @@ class DocumentCropService {
 
       // Output size = the longer of each opposing pair of edges (bounded).
       final outW =
-          math.max(edge(tl, tr), edge(bl, br)).round().clamp(16, _kMaxDim);
+          math.max(edge(tl, tr), edge(bl, br)).round().clamp(16, capDim);
       final outH =
-          math.max(edge(tl, bl), edge(tr, br)).round().clamp(16, _kMaxDim);
+          math.max(edge(tl, bl), edge(tr, br)).round().clamp(16, capDim);
 
       final dst = img.Image(width: outW, height: outH);
-      final rectified = img.copyRectify(
+      var rectified = img.copyRectify(
         src,
         topLeft: toPixel(tl),
         topRight: toPixel(tr),
@@ -97,6 +109,14 @@ class DocumentCropService {
         toImage: dst,
       );
 
+      if (sharpen) {
+        rectified = img.convolution(
+          rectified,
+          filter: const [0, -1, 0, -1, 12, -1, 0, -1, 0],
+          div: 8,
+        );
+      }
+
       final dir = File(srcPath).parent.path;
       final outPath =
           '$dir/ino_crop_${DateTime.now().microsecondsSinceEpoch}.jpg';
@@ -104,7 +124,8 @@ class DocumentCropService {
       final color = rectified.numChannels < 3
           ? rectified.convert(numChannels: 3)
           : rectified;
-      await File(outPath).writeAsBytes(img.encodeJpg(color, quality: 92));
+      await File(outPath)
+          .writeAsBytes(img.encodeJpg(color, quality: sharpen ? 95 : 92));
       return outPath;
     } catch (_) {
       return null;

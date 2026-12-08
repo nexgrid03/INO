@@ -167,7 +167,7 @@ class _DocumentHighlightState extends State<DocumentHighlight>
       }
 
       // Skip re-animating tiny jitter once fully revealed.
-      if (totalDist / 4.0 < 0.012 && _reveal.status == AnimationStatus.completed) {
+      if (totalDist / 4.0 < 0.015 && _reveal.status == AnimationStatus.completed) {
         _from = aligned;
         _to = aligned;
         _move.value = 1;
