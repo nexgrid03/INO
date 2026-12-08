@@ -303,17 +303,23 @@ class DocumentDetectionTracker {
     // 4) Revalidate when switching detection sources OR when corners suddenly
     //    jump to a different region, so an unrelated object can NEVER inherit
     //    the previous document lock or trigger diagonal cross-screen gliders.
-    //    Exception: an engine handover onto the SAME page (corners agree) keeps
-    //    the lock and the steady timer. On Android white/light backgrounds
-    //    OpenCV and the local detector alternate on one sheet, and restarting
-    //    confirmation on every switch meant readyToScan was never reached.
+    //    Android exception: an engine handover between OpenCV and localFallback
+    //    onto the SAME page (corners agree within engineAgreementDistance) keeps
+    //    the lock and steady timer instead of flashing/dropping the blue border.
+    //    iOS uses a single Vision engine, so its behaviour is unchanged.
+    final bool isAndroidEnginePair =
+        (_activeSource == DocumentDetectionSource.androidNativeOpenCv &&
+                reading.source == DocumentDetectionSource.localFallback) ||
+            (_activeSource == DocumentDetectionSource.localFallback &&
+                reading.source == DocumentDetectionSource.androidNativeOpenCv);
     final bool samePageSwitch = sourceChanged &&
+        isAndroidEnginePair &&
         !suddenJump &&
         (_smoothedCorners != null || _prevRawCorners != null) &&
         rawMovement <= engineAgreementDistance;
     final bool engineHandover = wasLocked && samePageSwitch;
     if (samePageSwitch) {
-      // The two engines pad differently; don't count that offset as movement.
+      // The two Android engines pad differently; don't count that offset as movement.
       rawMovement = 0.0;
     }
     if (wasLocked && ((sourceChanged && !engineHandover) || suddenJump)) {
@@ -679,12 +685,12 @@ class DocumentDetectionTracker {
     return m;
   }
 
-  /// Mean corner distance under which two engines are taken to be outlining
-  /// the same page (local fallback pads its quad and works on an 80-cell grid,
-  /// so its corners sit a little off OpenCV's even on the same sheet).
+  /// Mean corner distance under which two Android engines are taken to be
+  /// outlining the same page (local fallback pads its quad on an 80-cell grid,
+  /// so its corners sit slightly off OpenCV's even on the same sheet).
   static const double engineAgreementDistance = 0.06;
 
-  /// Consecutive disagreeing native hits needed before native OpenCV may take
+  /// Consecutive disagreeing native hits needed before Android OpenCV may take
   /// over a lock held by the local fallback detector.
   static const int nativeTakeOverHits = 2;
 
@@ -700,7 +706,7 @@ class DocumentDetectionTracker {
   ///
   /// Native may always take over when nothing is locked, or when native itself
   /// holds the lock. When the local fallback holds it, a native hit that agrees
-  /// adds nothing (and switching engines would restart confirmation), and a
+  /// adds nothing (and switching engines would churn tracking), and a
   /// disagreeing hit only wins once it repeats [nativeTakeOverHits] times in a
   /// row, so one stray OpenCV contour on a white table can't steal the page.
   static bool shouldNativeTakeOver({

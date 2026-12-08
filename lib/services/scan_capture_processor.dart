@@ -43,9 +43,7 @@ class ScanCaptureProcessor {
   /// never waste CPU decoding oversized 12 MP full-sensor camera captures.
   static const int kMaxCaptureDimension = 2000;
 
-  /// Higher longest-side cap for Android captures so dense printed/handwritten
-  /// text remains sharp after perspective warp without hitting sensor OOM.
-  static const int kAndroidMaxCaptureDimension = 3072;
+  static const int _kJpegQuality = 92;
 
   static bool get _isAndroid =>
       !kIsWeb && defaultTargetPlatform == TargetPlatform.android;
@@ -90,12 +88,11 @@ class ScanCaptureProcessor {
       } catch (_) {}
     }
 
-    // Android fast path: ONE engine-native, downscaled decode shared by still
-    // re-detection and the perspective warp. The generic path below decodes
-    // the full-sensor JPEG in pure Dart up to three times (still detector,
-    // plugin crop, rectify fallback), which took many seconds after every
-    // capture, and longest on white/light backgrounds, where native OpenCV
-    // misses and the Dart still detector has to run too.
+    // Android fast path: ONE engine-native, EXIF-upright, downscaled decode
+    // (capped to kMaxCaptureDimension = 2000px) shared by still re-detection
+    // and projective homography warp (JPEG quality 92). Preserves PDF
+    // direct-embed and upload fast-skip optimisations while avoiding repeated
+    // pure-Dart decodes on white/light backgrounds.
     if (_isAndroid) {
       try {
         final fast = await _processAndroid(
@@ -196,14 +193,23 @@ class ScanCaptureProcessor {
   static Future<({List<Offset>? corners, String source})> detectStillCorners(
     String capturePath, {
     Future<List<Offset>?> Function()? localDetect,
+    NativeStillDetector? nativeDetect,
+    Duration nativeTimeout = const Duration(milliseconds: 1800),
   }) async {
     for (final sensitivity in const [
       DetectionSensitivity.balanced,
       DetectionSensitivity.lenient,
     ]) {
       try {
-        final pts = await _detectStillNative(capturePath, sensitivity).timeout(
-          const Duration(milliseconds: 1800),
+        final Future<List<Offset>?> future = () async {
+          return nativeStillDetectorOverride != null
+              ? await nativeStillDetectorOverride!(capturePath, sensitivity)
+              : (nativeDetect != null
+                  ? await nativeDetect(capturePath, sensitivity)
+                  : await _detectStillNative(capturePath, sensitivity));
+        }();
+        final pts = await future.timeout(
+          nativeTimeout,
           onTimeout: () => null,
         );
         if (pts != null &&
@@ -219,10 +225,12 @@ class ScanCaptureProcessor {
     }
 
     try {
-      final fallbackPts = await (localDetect != null
-              ? localDetect()
-              : LiveDocumentDetector.detectInImageFile(capturePath))
-          .timeout(
+      final Future<List<Offset>?> fallbackFuture = () async {
+        return localDetect != null
+            ? await localDetect()
+            : await LiveDocumentDetector.detectInImageFile(capturePath);
+      }();
+      final fallbackPts = await fallbackFuture.timeout(
         const Duration(milliseconds: 2500),
         onTimeout: () => null,
       );
@@ -261,20 +269,41 @@ class ScanCaptureProcessor {
     ];
   }
 
-  /// Android capture pipeline. Returns null only if the engine could not decode
-  /// the capture, so the caller can fall back to the generic path.
+  /// Android single-decode capture pipeline (2000px max / JPEG quality 92).
+  /// Returns null only if the engine codec could not decode the capture, so
+  /// the caller can fall back safely to the generic path.
   static Future<({String path, String branch})?> _processAndroid({
     required String capturePath,
     List<Offset>? liveOutline,
   }) async {
     final decoded = await decodeUprightRgba(
       capturePath,
-      maxDimension: kAndroidMaxCaptureDimension,
+      maxDimension: kMaxCaptureDimension,
     );
     if (decoded == null) return null;
 
+    // Extract a <= 720px upright luma frame from the ALREADY-decoded RGBA so
+    // native OpenCV runs directly in memory (~20ms) instead of re-decoding the
+    // full-res JPEG file from disk twice in Kotlin (~700–1500ms). Skip native
+    // luma detection safely when downscaled dimensions fall below 16px so
+    // extreme-aspect or tiny images proceed cleanly to Dart fallback detection.
+    final lumaFrame = extractDownscaledLuma(
+      decoded.rgba,
+      decoded.width,
+      decoded.height,
+      maxLongSide: 720,
+    );
     final still = await detectStillCorners(
       capturePath,
+      nativeTimeout: const Duration(milliseconds: 600),
+      nativeDetect: lumaFrame == null
+          ? (_, _) async => null
+          : (_, sensitivity) => _detectStillLumaNative(
+              lumaFrame.y,
+              lumaFrame.width,
+              lumaFrame.height,
+              sensitivity,
+            ),
       localDetect: () async => LiveDocumentDetector.detectInRgba(
         decoded.rgba,
         decoded.width,
@@ -297,6 +326,23 @@ class ScanCaptureProcessor {
       branch = 'upright_fallback';
     }
 
+    // If no valid boundary exists and the capture is already an upright JPEG
+    // within kMaxCaptureDimension, reuse it directly without re-encoding.
+    if (corners == null) {
+      final ext = DocumentFileService.extensionOf(capturePath);
+      if (ext == 'jpg' || ext == 'jpeg') {
+        final header =
+            await DocumentFileService.inspectJpegHeader(File(capturePath));
+        if (header != null &&
+            header.orientation == 1 &&
+            header.width > 0 &&
+            header.height > 0 &&
+            math.max(header.width, header.height) <= kMaxCaptureDimension) {
+          return (path: capturePath, branch: branch);
+        }
+      }
+    }
+
     final outPath =
         '${File(capturePath).parent.path}/ino_scan_${DateTime.now().microsecondsSinceEpoch}.jpg';
     final flat = corners == null
@@ -312,17 +358,89 @@ class ScanCaptureProcessor {
         height,
         flat,
         outPath,
-        kAndroidMaxCaptureDimension,
+        kMaxCaptureDimension,
       ),
     );
     if (!ok) return null;
     return (path: outPath, branch: branch);
   }
 
+  /// Minimum downscaled dimension required by the native OpenCV still detector.
+  static const int _kMinNativeLumaDimension = 16;
+
+  /// Downscales an already-decoded upright RGBA8888 buffer into a compact
+  /// single-plane luma buffer (`<= maxLongSide`) for fast in-memory OpenCV
+  /// still detection without re-decoding the JPEG file on disk.
+  ///
+  /// Returns `null` when the source buffer is invalid or when the strided
+  /// downscaled dimensions fall below [_kMinNativeLumaDimension] (16px), so
+  /// extreme-aspect or tiny images never read past [rgba] and safely skip
+  /// native luma detection in favour of Dart fallback detection.
+  @visibleForTesting
+  static ({Uint8List y, int width, int height})? extractDownscaledLuma(
+    Uint8List rgba,
+    int w,
+    int h, {
+    int maxLongSide = 720,
+  }) {
+    if (w <= 0 || h <= 0 || maxLongSide <= 0 || rgba.length < w * h * 4) {
+      return null;
+    }
+    final longSide = math.max(w, h);
+    final step = longSide > maxLongSide
+        ? math.max(2, (longSide / maxLongSide).ceil())
+        : 1;
+    final dw = w ~/ step;
+    final dh = h ~/ step;
+    if (dw < _kMinNativeLumaDimension || dh < _kMinNativeLumaDimension) {
+      return null;
+    }
+    final y = Uint8List(dw * dh);
+    final w4 = w * 4;
+    for (int dy = 0; dy < dh; dy++) {
+      final srcRow = dy * step * w4;
+      final dstRow = dy * dw;
+      for (int dx = 0; dx < dw; dx++) {
+        final i = srcRow + dx * step * 4;
+        y[dstRow + dx] = (rgba[i] * 77 + rgba[i + 1] * 150 + rgba[i + 2] * 29) >> 8;
+      }
+    }
+    return (y: y, width: dw, height: dh);
+  }
+
+  static Future<List<Offset>?> _detectStillLumaNative(
+    Uint8List yBytes,
+    int width,
+    int height,
+    DetectionSensitivity sensitivity,
+  ) async {
+    final detected = await _detector.detect(
+      ScanInput.yuvFrame(
+        width: width,
+        height: height,
+        rotation: 0,
+        yBytes: yBytes,
+        uBytes: Uint8List(0),
+        vBytes: Uint8List(0),
+        yRowStride: width,
+        uvRowStride: 0,
+        uvPixelStride: 1,
+      ),
+      sensitivity: sensitivity,
+      minimumAspectRatio: 0.14,
+    );
+    if (detected == null) return null;
+    return [
+      Offset(detected.topLeft.x, detected.topLeft.y),
+      Offset(detected.topRight.x, detected.topRight.y),
+      Offset(detected.bottomRight.x, detected.bottomRight.y),
+      Offset(detected.bottomLeft.x, detected.bottomLeft.y),
+    ];
+  }
+
   /// Decodes [path] with the engine's native codec (EXIF orientation applied),
   /// downscaled so the long side is at most [maxDimension], and returns the
-  /// pixels as tightly packed RGBA8888. Far faster than a pure-Dart decode of a
-  /// 12–50 MP camera JPEG, and it runs off the UI thread.
+  /// pixels as tightly packed RGBA8888 off the UI thread.
   @visibleForTesting
   static Future<({Uint8List rgba, int width, int height})?> decodeUprightRgba(
     String path, {
@@ -360,7 +478,7 @@ class ScanCaptureProcessor {
 
   /// Background-isolate step: projective (homography) warp of the [corners]
   /// quad out of the RGBA source, or the whole frame when [corners] is null,
-  /// then JPEG encode to [outPath]. Returns false on failure.
+  /// then JPEG encode at quality [_kJpegQuality] (`92`) to [outPath].
   static Future<bool> _warpAndEncodeSync(
     TransferableTypedData pixels,
     int w,
@@ -382,16 +500,18 @@ class ScanCaptureProcessor {
       } else {
         out = _homographyWarp(src, w, h, corners, maxDimension);
       }
-      await File(outPath).writeAsBytes(img.encodeJpg(out, quality: 95));
+      await File(outPath).writeAsBytes(
+        img.encodeJpg(out, quality: _kJpegQuality),
+      );
       return true;
     } catch (_) {
       return false;
     }
   }
 
-  /// Inverse-maps every output pixel through the unit-square→quad homography
-  /// and samples the RGBA source bilinearly. A homography (not a bilinear
-  /// blend of corners) is what keeps a tilted page's text evenly spaced.
+  /// Inverse-maps every output pixel through the unit-square->quad homography
+  /// and samples the RGBA source bilinearly so tilted page text stays evenly
+  /// spaced and rectified without affine shear.
   static img.Image _homographyWarp(
     Uint8List src,
     int w,
@@ -431,12 +551,21 @@ class ScanCaptureProcessor {
     } else {
       final dx1 = x1 - x2, dx2 = x3 - x2, dy1 = y1 - y2, dy2 = y3 - y2;
       final den = dx1 * dy2 - dx2 * dy1;
-      g = (sx * dy2 - dx2 * sy) / den;
-      hh = (dx1 * sy - sx * dy1) / den;
-      a = x1 - x0 + g * x1;
-      b = x3 - x0 + hh * x3;
-      d = y1 - y0 + g * y1;
-      e = y3 - y0 + hh * y3;
+      if (den.abs() < 1e-9) {
+        a = x1 - x0;
+        b = x3 - x0;
+        d = y1 - y0;
+        e = y3 - y0;
+        g = 0;
+        hh = 0;
+      } else {
+        g = (sx * dy2 - dx2 * sy) / den;
+        hh = (dx1 * sy - sx * dy1) / den;
+        a = x1 - x0 + g * x1;
+        b = x3 - x0 + hh * x3;
+        d = y1 - y0 + g * y1;
+        e = y3 - y0 + hh * y3;
+      }
     }
 
     final out = Uint8List(outW * outH * 3);
@@ -450,10 +579,10 @@ class ScanCaptureProcessor {
       for (var px = 0; px < outW; px++) {
         final u = px * du;
         final z = g * u + bz;
-        var fx = (a * u + bx) / z;
-        var fy = (d * u + by) / z;
-        if (fx < 0) fx = 0;
-        if (fy < 0) fy = 0;
+        var fx = z.abs() < 1e-9 ? x0 : (a * u + bx) / z;
+        var fy = z.abs() < 1e-9 ? y0 : (d * u + by) / z;
+        if (!fx.isFinite || fx < 0) fx = 0;
+        if (!fy.isFinite || fy < 0) fy = 0;
         if (fx > maxX) fx = maxX.toDouble();
         if (fy > maxY) fy = maxY.toDouble();
         final ix = fx.toInt(), iy = fy.toInt();

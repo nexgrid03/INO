@@ -106,9 +106,14 @@ class LiveDocumentDetector {
     _prevShape = null;
   }
 
-  /// Analyzes a live [CameraImage] (YUV420 luma plane or BGRA8888) and returns
+  /// Analyzes a live [CameraImage] (YUV420 luma+chroma or BGRA8888) and returns
   /// a [DocumentSignal] with sensor-space corners (`0..1`).
-  DocumentSignal analyze(CameraImage image) {
+  ///
+  /// When [roi] is provided (normalized `0..1` sensor-space rect corresponding
+  /// to the visible `BoxFit.cover` preview), the 80×80 sampling grid focuses on
+  /// that visible area so off-screen pages, desks, or laptop keyboards outside
+  /// the preview cannot contaminate or merge with the framed document.
+  DocumentSignal analyze(CameraImage image, {Rect? roi}) {
     if (image.planes.isEmpty) return DocumentSignal.none;
     final plane = image.planes.first;
     final bytes = plane.bytes;
@@ -122,10 +127,23 @@ class LiveDocumentDetector {
         ? (plane.bytesPerPixel ?? 4)
         : (plane.bytesPerPixel ?? 1);
 
-    final int x0 = (w * _regionStart).floor();
-    final int x1 = (w * _regionEnd).ceil().clamp(x0 + 1, w);
-    final int y0 = (h * _regionStart).floor();
-    final int y1 = (h * _regionEnd).ceil().clamp(y0 + 1, h);
+    final double rLeft =
+        (roi != null && roi.width >= 0.20 ? roi.left : _regionStart)
+            .clamp(_regionStart, _regionEnd - 0.15);
+    final double rRight =
+        (roi != null && roi.width >= 0.20 ? roi.right : _regionEnd)
+            .clamp(rLeft + 0.15, _regionEnd);
+    final double rTop =
+        (roi != null && roi.height >= 0.20 ? roi.top : _regionStart)
+            .clamp(_regionStart, _regionEnd - 0.15);
+    final double rBottom =
+        (roi != null && roi.height >= 0.20 ? roi.bottom : _regionEnd)
+            .clamp(rTop + 0.15, _regionEnd);
+
+    final int x0 = (w * rLeft).floor();
+    final int x1 = (w * rRight).ceil().clamp(x0 + 1, w);
+    final int y0 = (h * rTop).floor();
+    final int y1 = (h * rBottom).ceil().clamp(y0 + 1, h);
     final int rw = x1 - x0;
     final int rh = y1 - y0;
     if (rw < 8 || rh < 8) return DocumentSignal.none;
@@ -335,17 +353,7 @@ class LiveDocumentDetector {
       if (decoded == null) return null;
       decoded = img.bakeOrientation(decoded);
       final detector = LiveDocumentDetector();
-      final signal = detector.analyzeImage(decoded);
-      final corners = signal.corners;
-      if (corners == null ||
-          corners.length != 4 ||
-          signal.confidence < 0.36 ||
-          !DocumentDetectionTracker.isValidDocumentQuad(corners)) {
-        return null;
-      }
-      return <double>[
-        for (final c in corners) ...[c.dx, c.dy],
-      ];
+      return _validatedCorners(detector.analyzeImage(decoded));
     } catch (_) {
       return null;
     }
@@ -636,13 +644,18 @@ class LiveDocumentDetector {
         maxComponents: 3,
       );
 
-      // Pass 2: spine-aware split (if an open spiral notebook has a dark wire /
-      // gutter trough in raw `_smooth`, preserve that valley so two adjacent
-      // pages don't merge into a frame-spanning non-quad blob).
+      // Pass 2: spine-aware split (if an open notebook has a wire / gutter /
+      // grey fold crease inside bright white paper, split along that crease so
+      // two adjacent pages don't merge into one frame-spanning blob).
+      // Compares raw/smoothed luma against `_paperSmooth` (local white paper)
+      // rather than only `cut - 14`, because a grey fold (~160) on bright paper
+      // (~220) is well above the desk-vs-paper Otsu threshold (~135).
       for (int i = 0; i < _cellCount; i++) {
-        final isDeepValley = _smooth[i] < cut - 14 && _gradSmooth[i] >= 18;
+        final isDeepValley = (_smooth[i] < cut - 14 && _gradSmooth[i] >= 18) ||
+            ((_paperSmooth[i] - _samples[i]) >= 16 && _gradRaw[i] >= 12);
         _mask[i] = (_paperSmooth[i] >= cut && !isDeepValley) ? 1 : 0;
       }
+      _splitNotebookSpineCrease(cut);
       _collectBlobs(
         candidates: candidates,
         sourceGrid: _paperSmooth,
@@ -968,17 +981,23 @@ class LiveDocumentDetector {
     }
 
     // If the highest-scoring candidate touches the camera viewport borders
-    // (e.g. a clipped white table or desk edge extending off-screen) AND a
-    // clean unclipped document sits inside it, prefer the nested inner document.
+    // (e.g. a clipped white table, desk edge, or a 2-page notebook merged
+    // across a spine into an off-screen adjacent page) AND a clean unclipped
+    // single document sits inside it (pulling the clipped border cleanly
+    // inward), prefer that complete unclipped document.
     if (best != null && candidates.length > 1) {
       final outer = best;
-      final outerEdgesClipped = (outer.bounds.left <= 0.025 ? 1 : 0) +
-          (outer.bounds.right >= 0.975 ? 1 : 0) +
-          (outer.bounds.top <= 0.025 ? 1 : 0) +
-          (outer.bounds.bottom >= 0.975 ? 1 : 0);
+      final bool clippedLeft = outer.bounds.left <= 0.025;
+      final bool clippedRight = outer.bounds.right >= 0.975;
+      final bool clippedTop = outer.bounds.top <= 0.025;
+      final bool clippedBottom = outer.bounds.bottom >= 0.975;
+      final outerEdgesClipped = (clippedLeft ? 1 : 0) +
+          (clippedRight ? 1 : 0) +
+          (clippedTop ? 1 : 0) +
+          (clippedBottom ? 1 : 0);
       final outerArea =
           DocumentDetectionTracker.polygonArea(outer.corners);
-      if (outerEdgesClipped >= 1 && outerArea > 0.48) {
+      if (outerEdgesClipped >= 1 && outerArea > 0.40) {
         _DocumentShape? bestNested;
         for (final cand in candidates) {
           if (identical(cand, outer)) continue;
@@ -988,15 +1007,22 @@ class LiveDocumentDetector {
               b.top >= 0.035 &&
               b.bottom <= 0.965;
           if (!unclipped) continue;
-          final containedSides =
-              (b.left >= outer.bounds.left + 0.04 ? 1 : 0) +
-                  (b.right <= outer.bounds.right - 0.04 ? 1 : 0) +
-                  (b.top >= outer.bounds.top + 0.04 ? 1 : 0) +
-                  (b.bottom <= outer.bounds.bottom - 0.04 ? 1 : 0);
+          // Must lie inside outer (allowing 0.03 tolerance on shared page edges).
+          final withinOuter = b.left >= outer.bounds.left - 0.03 &&
+              b.right <= outer.bounds.right + 0.03 &&
+              b.top >= outer.bounds.top - 0.03 &&
+              b.bottom <= outer.bounds.bottom + 0.03;
+          if (!withinOuter) continue;
+          final pulledInClippedEdge =
+              (clippedLeft && b.left >= outer.bounds.left + 0.05) ||
+                  (clippedRight && b.right <= outer.bounds.right - 0.05) ||
+                  (clippedTop && b.top >= outer.bounds.top + 0.05) ||
+                  (clippedBottom && b.bottom <= outer.bounds.bottom - 0.05);
           final innerArea =
               DocumentDetectionTracker.polygonArea(cand.corners);
-          if (containedSides >= 3 &&
+          if (pulledInClippedEdge &&
               innerArea >= 0.14 &&
+              innerArea < outerArea * 0.92 &&
               cand.confidence >= 0.45) {
             if (bestNested == null || cand.score > bestNested.score) {
               bestNested = cand;
@@ -1010,6 +1036,88 @@ class LiveDocumentDetector {
     }
 
     return best;
+  }
+
+  /// Detects a continuous straight vertical or horizontal fold/spine shadow
+  /// running through a bright paper region in `_mask` (e.g., an open two-page
+  /// notebook where both pages share bright paper above [cut]) and carves a
+  /// clean split along that crease so individual pages separate cleanly.
+  void _splitNotebookSpineCrease(int cut) {
+    // Check vertical spine creases (columns) and horizontal spine creases (rows).
+    int bestCol = -1;
+    double bestColScore = 0.0;
+    for (int gx = 6; gx < _grid - 6; gx++) {
+      int brightCells = 0;
+      int valleyCells = 0;
+      int dipSum = 0;
+      for (int gy = 2; gy < _grid - 2; gy++) {
+        final idx = gy * _grid + gx;
+        if (_paperSmooth[idx] < cut) continue;
+        brightCells++;
+        final leftRef = math.max(_samples[idx - 2], _samples[idx - 3]);
+        final rightRef = math.max(_samples[idx + 2], _samples[idx + 3]);
+        if (leftRef < cut || rightRef < cut) continue;
+        final dip = math.min(leftRef, rightRef) - _samples[idx];
+        if (dip >= 14) {
+          valleyCells++;
+          dipSum += dip;
+        }
+      }
+      if (brightCells >= _grid ~/ 3 && valleyCells >= (brightCells * 0.50)) {
+        final score = (valleyCells / brightCells) * (dipSum / valleyCells);
+        if (score > bestColScore) {
+          bestColScore = score;
+          bestCol = gx;
+        }
+      }
+    }
+    if (bestCol >= 0) {
+      for (int gy = 0; gy < _grid; gy++) {
+        for (int dx = -1; dx <= 1; dx++) {
+          final x = bestCol + dx;
+          if (x >= 0 && x < _grid) _mask[gy * _grid + x] = 0;
+        }
+      }
+      return;
+    }
+
+    int bestRow = -1;
+    double bestRowScore = 0.0;
+    for (int gy = 6; gy < _grid - 6; gy++) {
+      int brightCells = 0;
+      int valleyCells = 0;
+      int dipSum = 0;
+      for (int gx = 2; gx < _grid - 2; gx++) {
+        final idx = gy * _grid + gx;
+        if (_paperSmooth[idx] < cut) continue;
+        brightCells++;
+        final upRef =
+            math.max(_samples[(gy - 2) * _grid + gx], _samples[(gy - 3) * _grid + gx]);
+        final dnRef =
+            math.max(_samples[(gy + 2) * _grid + gx], _samples[(gy + 3) * _grid + gx]);
+        if (upRef < cut || dnRef < cut) continue;
+        final dip = math.min(upRef, dnRef) - _samples[idx];
+        if (dip >= 14) {
+          valleyCells++;
+          dipSum += dip;
+        }
+      }
+      if (brightCells >= _grid ~/ 3 && valleyCells >= (brightCells * 0.50)) {
+        final score = (valleyCells / brightCells) * (dipSum / valleyCells);
+        if (score > bestRowScore) {
+          bestRowScore = score;
+          bestRow = gy;
+        }
+      }
+    }
+    if (bestRow >= 0) {
+      for (int gx = 0; gx < _grid; gx++) {
+        for (int dy = -1; dy <= 1; dy++) {
+          final y = bestRow + dy;
+          if (y >= 0 && y < _grid) _mask[y * _grid + gx] = 0;
+        }
+      }
+    }
   }
 
   /// Extracts up to [maxComponents] largest valid blobs from `_mask`, fits a
@@ -1133,13 +1241,22 @@ class LiveDocumentDetector {
     if (quadFit < 0.78) return null;
 
     // Reject full-width horizontal surfaces (tabletop/wall extending across both
-    // left and right camera edges without filling vertically as a full close-up).
+    // left and right ROI/camera edges without filling vertically as a close-up).
+    // On an 80×80 grid over [rx, rx + rw], outermost cell centers sit at
+    // rx + 0.5*cellW and rx + rw - 0.5*cellW; 0.75*cellW catches true
+    // edge-to-edge spans without rejecting framed close-up pages.
+    final double roiW = cellW * _grid;
+    final double roiH = cellH * _grid;
+    final double roiLeftEdge = rx + cellW * 0.75;
+    final double roiRightEdge = rx + roiW - cellW * 0.75;
     double minX = 1.0, maxX = 0.0;
     for (final p in orderedRaw) {
       if (p.dx < minX) minX = p.dx;
       if (p.dx > maxX) maxX = p.dx;
     }
-    if (minX <= 0.015 && maxX >= 0.985 && rawQuadArea < 0.88) {
+    if (minX <= roiLeftEdge &&
+        maxX >= roiRightEdge &&
+        rawQuadArea < 0.88 * roiW * roiH) {
       return null;
     }
 

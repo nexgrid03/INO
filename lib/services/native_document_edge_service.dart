@@ -162,7 +162,8 @@ class NativeDocumentEdgeService {
           return;
         }
 
-        // On Android, reject background surfaces/desks/tables that touch camera borders.
+        // On Android, reject uncontained background surfaces/desks/tables/walls
+        // flush against camera viewport borders.
         if (!_isIOS && isBorderSurface(pts)) {
           _emitEmpty();
           return;
@@ -370,12 +371,13 @@ class NativeDocumentEdgeService {
     }
 
     // YUV420 — detector uses luma only; chroma can be empty placeholders.
-    // On high-res Android streams (e.g. ResolutionPreset.max -> 1080p/4K),
+    // On high-res Android streams (e.g. ResolutionPreset.veryHigh -> 1080p+),
     // stride-downsample luma so normalized edge detection stays fast & low-RAM
-    // while camera.takePicture() captures at full sensor resolution.
+    // while camera.takePicture() captures sharp stills.
     final y = image.planes[0];
     if (!_isIOS && math.max(image.width, image.height) > 1280) {
-      final step = math.max(2, (math.max(image.width, image.height) / 960).ceil());
+      final step =
+          math.max(2, (math.max(image.width, image.height) / 960).ceil());
       final dw = image.width ~/ step;
       final dh = image.height ~/ step;
       if (dw >= 64 && dh >= 64) {

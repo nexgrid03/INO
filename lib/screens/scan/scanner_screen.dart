@@ -66,6 +66,62 @@ class ScannerScreen extends StatefulWidget {
     _ScannerScreenState._cachedCameras = null;
   }
 
+  /// Pure metering eligibility gate used by [_ScannerScreenState] to prevent
+  /// repeated CameraX AF/AE `lock3A` storms on Android while preserving the
+  /// existing iOS metering cadence.
+  @visibleForTesting
+  static bool shouldTriggerDocumentMetering({
+    required bool isIOS,
+    required bool isStreaming,
+    required bool isCaptureInFlight,
+    required bool isTeardownStarted,
+    required bool isMeteringInFlight,
+    required Offset targetPoint,
+    required DateTime now,
+    DateTime? lastMeterAt,
+    Offset? lastFocusPoint,
+  }) {
+    if (!isStreaming ||
+        isCaptureInFlight ||
+        isTeardownStarted ||
+        isMeteringInFlight) {
+      return false;
+    }
+    final Duration moveCooldown = isIOS
+        ? const Duration(milliseconds: 650)
+        : const Duration(milliseconds: 2500);
+    final Duration steadyCooldown = isIOS
+        ? const Duration(seconds: 3)
+        : const Duration(milliseconds: 6000);
+    final double minMoveDistance = isIOS ? 0.08 : 0.15;
+
+    if (lastMeterAt != null && now.difference(lastMeterAt) < moveCooldown) {
+      return false;
+    }
+    if (lastFocusPoint != null &&
+        lastMeterAt != null &&
+        (targetPoint - lastFocusPoint).distance < minMoveDistance &&
+        now.difference(lastMeterAt) < steadyCooldown) {
+      return false;
+    }
+    return true;
+  }
+
+  /// Decides whether Android CameraX needs an explicit `setExposurePoint`
+  /// before `setFocusPoint`. In `camera_android_camerax`, `setFocusPoint`
+  /// preserves any previously set `MeteringMode.ae` point in the combined
+  /// `FocusMeteringAction`, whereas calling both back-to-back submits two
+  /// sequential `startFocusAndMetering` requests (cancelling the first AF lock).
+  @visibleForTesting
+  static bool shouldUpdateAndroidExposurePoint({
+    required Offset targetPoint,
+    Offset? lastExposurePoint,
+    double minExposureShift = 0.20,
+  }) {
+    if (lastExposurePoint == null) return true;
+    return (targetPoint - lastExposurePoint).distance >= minExposureShift;
+  }
+
   @override
   State<ScannerScreen> createState() => _ScannerScreenState();
 }
@@ -113,8 +169,9 @@ class _ScannerScreenState extends State<ScannerScreen>
   // Both feed DocumentFrameReading into the single shared DocumentDetectionTracker.
   final LiveDocumentDetector _localDetector = LiveDocumentDetector();
   final NativeDocumentEdgeService _nativeEdges = NativeDocumentEdgeService();
-  final DocumentDetectionTracker _tracker = DocumentDetectionTracker(
-    maxMissedFrames: 5,
+  late final DocumentDetectionTracker _tracker = DocumentDetectionTracker(
+    maxMissedFrames:
+        (!kIsWeb && defaultTargetPlatform == TargetPlatform.android) ? 5 : 4,
   );
   bool _iosVisionActive = false;
   bool _lastBlurry = false;
@@ -133,10 +190,14 @@ class _ScannerScreenState extends State<ScannerScreen>
   final ValueNotifier<List<Offset>?> _docCorners =
       ValueNotifier<List<Offset>?>(null);
   final ValueNotifier<Size?> _analysisSize = ValueNotifier<Size?>(null);
+  Size? _viewportSize;
 
   List<Offset>? _lastStableCorners;
   DateTime? _lastFocusMeterAt;
   Offset? _lastFocusPoint;
+  Offset? _lastExposurePoint;
+  bool _meteringInFlight = false;
+  Future<void>? _meteringFuture;
 
   static const int _kSampleIntervalMs = 70;
   static const int _kNativeEmptyBeforeRecovery = 3;
@@ -173,6 +234,13 @@ class _ScannerScreenState extends State<ScannerScreen>
 
   Future<void> _teardownCamera(CameraController? controller) async {
     if (controller == null) return;
+    _lastExposurePoint = null;
+    final pendingMeter = _meteringFuture;
+    if (pendingMeter != null) {
+      try {
+        await pendingMeter.timeout(const Duration(milliseconds: 250));
+      } catch (_) {}
+    }
     try {
       if (controller.value.isStreamingImages) {
         await controller.stopImageStream();
@@ -319,12 +387,11 @@ class _ScannerScreenState extends State<ScannerScreen>
       orElse: () => cameras.first,
     );
     final isIOS = !kIsWeb && defaultTargetPlatform == TargetPlatform.iOS;
-    // 1080p (veryHigh) on iOS for sharp stills without 12MP BGRA stream copies;
-    // max on Android so takePicture() captures full-sensor sharp documents
-    // (preserving stale-cache recovery semantics on initialize failure).
+    // 1080p (veryHigh) on iOS (unchanged) and Android (sharp stills while
+    // NativeDocumentEdgeService stride-downsamples live YUV >1280px).
     final controller = CameraController(
       back,
-      isIOS ? ResolutionPreset.veryHigh : ResolutionPreset.max,
+      ResolutionPreset.veryHigh,
       enableAudio: false,
       imageFormatGroup:
           isIOS ? ImageFormatGroup.bgra8888 : ImageFormatGroup.yuv420,
@@ -418,6 +485,12 @@ class _ScannerScreenState extends State<ScannerScreen>
     await _nativeSub?.cancel();
     _nativeSub = null;
     await _nativeEdges.stop();
+    final pendingMeter = _meteringFuture;
+    if (pendingMeter != null) {
+      try {
+        await pendingMeter.timeout(const Duration(milliseconds: 250));
+      } catch (_) {}
+    }
     if (controller != null && controller.value.isStreamingImages) {
       try {
         await controller.stopImageStream();
@@ -474,10 +547,38 @@ class _ScannerScreenState extends State<ScannerScreen>
     _updateAnalysisSize(reading.frameSize);
 
     if (reading.isDetected) {
+      // On Android, reject native OpenCV detections whose corners project
+      // outside the visible BoxFit.cover viewport (e.g. merged two-page spans
+      // or background edges clipped off the sides of tall screens).
+      if (!_iosVisionActive && reading.corners != null) {
+        final visRect = _androidVisibleAnalysisRect(
+          uprightSize: reading.frameSize ?? _analysisSize.value,
+        );
+        if (visRect != null && !isQuadVisibleInRect(reading.corners!, visRect)) {
+          _nativeEmptyStreak++;
+          _nativeDisagreeStreak = 0;
+          if (_tracker.activeCorners != null &&
+              _tracker.activeSource == DocumentDetectionSource.localFallback) {
+            return;
+          }
+          if (_nativeEmptyStreak < _kNativeEmptyBeforeRecovery) {
+            _applyTrackingDecision(
+              _tracker.addReading(
+                DocumentFrameReading.empty(
+                  source: reading.source,
+                  frameSize: reading.frameSize,
+                  appliedRotationDegrees: reading.appliedRotationDegrees,
+                ),
+              ),
+            );
+          }
+          return;
+        }
+      }
+
       // While the local detector holds a lock (typical for white/light
-      // backgrounds, where OpenCV only hits now and then), a single native
-      // probe hit must not tear that lock down: doing so dropped the outline,
-      // reset the steady timer, and auto-capture never fired.
+      // backgrounds, where OpenCV only hits intermittently), a single native
+      // probe hit must not tear that lock down or steal the blue outline.
       if (!DocumentDetectionTracker.shouldNativeTakeOver(
         activeSource: _tracker.activeSource,
         activeCorners: _tracker.activeCorners,
@@ -600,17 +701,45 @@ class _ScannerScreenState extends State<ScannerScreen>
     _applyTrackingDecision(_tracker.addReading(reading));
   }
 
-  void _meterOnDocumentThrottled() {
-    final now = DateTime.now();
-    if (_lastFocusMeterAt != null &&
-        now.difference(_lastFocusMeterAt!) < const Duration(milliseconds: 650)) {
-      return;
+  bool _isCameraReadyForMetering(
+    CameraController? controller, {
+    bool allowDuringCapture = false,
+  }) {
+    if (!mounted || _cameraTeardownStarted || _committing) return false;
+    if (_phase != _Phase.ready) return false;
+    if (controller == null ||
+        !identical(_controller, controller) ||
+        !controller.value.isInitialized) {
+      return false;
     }
+    if (!allowDuringCapture) {
+      if (_captureInFlight ||
+          _captureSessionBusy ||
+          !_streaming ||
+          !controller.value.isStreamingImages) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  void _meterOnDocumentThrottled() {
+    final controller = _controller;
+    if (!_isCameraReadyForMetering(controller)) return;
+    final now = DateTime.now();
     final point = _currentDocumentCenter();
-    if (_lastFocusPoint != null &&
-        _lastFocusMeterAt != null &&
-        (point - _lastFocusPoint!).distance < 0.08 &&
-        now.difference(_lastFocusMeterAt!) < const Duration(seconds: 3)) {
+    final isIOS = !kIsWeb && defaultTargetPlatform == TargetPlatform.iOS;
+    if (!ScannerScreen.shouldTriggerDocumentMetering(
+      isIOS: isIOS,
+      isStreaming: _streaming && controller!.value.isStreamingImages,
+      isCaptureInFlight: _captureInFlight || _captureSessionBusy,
+      isTeardownStarted: _cameraTeardownStarted || _committing,
+      isMeteringInFlight: _meteringInFlight,
+      targetPoint: point,
+      now: now,
+      lastMeterAt: _lastFocusMeterAt,
+      lastFocusPoint: _lastFocusPoint,
+    )) {
       return;
     }
     _lastFocusMeterAt = now;
@@ -722,9 +851,15 @@ class _ScannerScreenState extends State<ScannerScreen>
       }
     }
 
-    // Local recovery/fallback detector (runs when OpenCV misses on low-contrast
-    // white-on-white, curved notebooks, or warm/colored surfaces).
-    final signal = _localDetector.analyze(image);
+    // Local fallback detector (when native OpenCV is unavailable or empty).
+    // Focus the 80×80 grid on the visible BoxFit.cover viewport (with a tiny
+    // outer margin) so off-screen adjacent pages or desks cannot contaminate
+    // the single document framed on screen.
+    final visibleUpright = _androidVisibleAnalysisRect(uprightSize: uprightSize);
+    final Rect? sensorRoi = visibleUpright == null
+        ? null
+        : _sensorRoiFromUpright(visibleUpright, quarterTurns);
+    final signal = _localDetector.analyze(image, roi: sensorRoi);
     final rawCorners = signal.corners;
     final DocumentFrameReading reading;
     if (rawCorners != null && rawCorners.length == 4) {
@@ -736,13 +871,22 @@ class _ScannerScreenState extends State<ScannerScreen>
             mirror: false,
           ),
       ];
-      reading = DocumentFrameReading.detected(
-        corners: uprightCorners,
-        source: DocumentDetectionSource.localFallback,
-        frameSize: uprightSize,
-        appliedRotationDegrees: rotDeg,
-        confidence: signal.confidence,
-      );
+      if (visibleUpright != null &&
+          !isQuadVisibleInRect(uprightCorners, visibleUpright)) {
+        reading = DocumentFrameReading.empty(
+          source: DocumentDetectionSource.localFallback,
+          frameSize: uprightSize,
+          appliedRotationDegrees: rotDeg,
+        );
+      } else {
+        reading = DocumentFrameReading.detected(
+          corners: uprightCorners,
+          source: DocumentDetectionSource.localFallback,
+          frameSize: uprightSize,
+          appliedRotationDegrees: rotDeg,
+          confidence: signal.confidence,
+        );
+      }
     } else {
       reading = DocumentFrameReading.empty(
         source: DocumentDetectionSource.localFallback,
@@ -751,6 +895,56 @@ class _ScannerScreenState extends State<ScannerScreen>
       );
     }
     _applyTrackingDecision(_tracker.addReading(reading));
+  }
+
+  Rect? _androidVisibleAnalysisRect({required Size? uprightSize}) {
+    final controller = _controller;
+    final viewport = _viewportSize;
+    if (controller == null ||
+        !controller.value.isInitialized ||
+        viewport == null ||
+        viewport.isEmpty ||
+        uprightSize == null ||
+        uprightSize.isEmpty) {
+      return null;
+    }
+    final orientation = _effectiveDeviceOrientation(controller);
+    final sourceSize = previewDisplaySizeForOrientation(
+      previewSize: controller.value.previewSize,
+      deviceOrientation: orientation,
+    );
+    return visibleAnalysisRect(
+      sourceSize: sourceSize,
+      analysisSize: uprightSize,
+      canvasSize: viewport,
+    );
+  }
+
+  /// Maps an upright visible viewport [Rect] back into raw sensor coordinates
+  /// (inverse of [rotateSensorPoint]) with a small 2% margin so edges near the
+  /// screen boundary still have clean outside-edge contrast.
+  Rect _sensorRoiFromUpright(Rect uprightRoi, int quarterTurns) {
+    final inverseTurns = (4 - (quarterTurns % 4)) % 4;
+    final corners = [
+      uprightRoi.topLeft,
+      uprightRoi.topRight,
+      uprightRoi.bottomRight,
+      uprightRoi.bottomLeft,
+    ].map((p) => rotateSensorPoint(p, quarterTurns: inverseTurns, mirror: false));
+    double minX = 1.0, maxX = 0.0, minY = 1.0, maxY = 0.0;
+    for (final p in corners) {
+      if (p.dx < minX) minX = p.dx;
+      if (p.dx > maxX) maxX = p.dx;
+      if (p.dy < minY) minY = p.dy;
+      if (p.dy > maxY) maxY = p.dy;
+    }
+    const double pad = 0.02;
+    return Rect.fromLTRB(
+      (minX - pad).clamp(0.01, 0.99),
+      (minY - pad).clamp(0.01, 0.99),
+      (maxX + pad).clamp(0.01, 0.99),
+      (maxY + pad).clamp(0.01, 0.99),
+    );
   }
 
   void _enter(ScannerState next) {
@@ -765,36 +959,110 @@ class _ScannerScreenState extends State<ScannerScreen>
 
     // Keep continuous autofocus active on both Android & iOS (locking AF early
     // on Android blurred pages as users adjusted framing and broke detection).
+    final isIOS = !kIsWeb && defaultTargetPlatform == TargetPlatform.iOS;
     if (newDetection) {
       HapticFeedback.selectionClick();
-      unawaited(_meterOnDocument());
+      if (isIOS) {
+        unawaited(_meterOnDocument());
+      } else {
+        _meterOnDocumentThrottled();
+      }
     } else if (next == ScannerState.readyToScan) {
       HapticFeedback.lightImpact();
-      unawaited(_meterOnDocument());
-      final cooldownElapsed = _lastAutoCaptureAt == null ||
-          DateTime.now().difference(_lastAutoCaptureAt!) >=
-              const Duration(milliseconds: 1800);
-      if (_isAutoMode &&
-          !_autoCaptureLatched &&
-          !_captureInFlight &&
-          !_captureSessionBusy &&
-          cooldownElapsed) {
-        _capturePressed(isAutoTrigger: true);
+      if (isIOS) {
+        unawaited(_meterOnDocument());
       }
     }
   }
 
   /// Point focus/exposure at the document centre (preview-normalised 0..1).
-  Future<void> _meterOnDocument({Offset? point}) async {
+  Future<void> _meterOnDocument({
+    Offset? point,
+    bool allowDuringCapture = false,
+  }) async {
     final controller = _controller;
-    if (controller == null || !controller.value.isInitialized) return;
+    if (_meteringInFlight) {
+      if (allowDuringCapture && _meteringFuture != null) {
+        try {
+          await _meteringFuture!.timeout(const Duration(milliseconds: 250));
+        } catch (_) {}
+      }
+      return;
+    }
+    if (!_isCameraReadyForMetering(
+      controller,
+      allowDuringCapture: allowDuringCapture,
+    )) {
+      return;
+    }
+
     final target = point ?? _currentDocumentCenter();
+    final isIOS = !kIsWeb && defaultTargetPlatform == TargetPlatform.iOS;
+    _meteringInFlight = true;
     _lastFocusMeterAt = DateTime.now();
     _lastFocusPoint = target;
+
+    Future<void> run() async {
+      try {
+        if (isIOS) {
+          if (!_isCameraReadyForMetering(
+            controller,
+            allowDuringCapture: allowDuringCapture,
+          )) {
+            return;
+          }
+          await controller!.setFocusPoint(target);
+          if (!_isCameraReadyForMetering(
+            controller,
+            allowDuringCapture: allowDuringCapture,
+          )) {
+            return;
+          }
+          await controller.setExposurePoint(target);
+        } else {
+          final updateExposure =
+              ScannerScreen.shouldUpdateAndroidExposurePoint(
+            targetPoint: target,
+            lastExposurePoint: _lastExposurePoint,
+          );
+          if (updateExposure) {
+            if (!_isCameraReadyForMetering(
+              controller,
+              allowDuringCapture: allowDuringCapture,
+            )) {
+              return;
+            }
+            await controller!.setExposurePoint(target);
+            if (_isCameraReadyForMetering(
+              controller,
+              allowDuringCapture: allowDuringCapture,
+            )) {
+              _lastExposurePoint = target;
+            }
+          }
+          if (!_isCameraReadyForMetering(
+            controller,
+            allowDuringCapture: allowDuringCapture,
+          )) {
+            return;
+          }
+          await controller!.setFocusPoint(target);
+        }
+      } catch (_) {
+      } finally {
+        _meteringInFlight = false;
+      }
+    }
+
+    final future = run();
+    _meteringFuture = future;
     try {
-      await controller.setFocusPoint(target);
-      await controller.setExposurePoint(target);
-    } catch (_) {}
+      await future;
+    } finally {
+      if (identical(_meteringFuture, future)) {
+        _meteringFuture = null;
+      }
+    }
   }
 
   // ---- Controls & Actions -------------------------------------------------
@@ -885,7 +1153,7 @@ class _ScannerScreenState extends State<ScannerScreen>
           DateTime.now().difference(_lastFocusMeterAt!) >
               const Duration(seconds: 2);
       if (needsFreshFocus) {
-        await _meterOnDocument();
+        await _meterOnDocument(allowDuringCapture: true);
       }
 
       await _stopDetection();
@@ -896,8 +1164,8 @@ class _ScannerScreenState extends State<ScannerScreen>
       setState(() => _state = ScannerState.capturing);
 
       // Give AF time to converge before taking the still frame.
-      // On Android CameraX, also ensure a very recently triggered meter pulse
-      // has at least ~360 ms total converge time so text isn't mid-sweep.
+      // iOS timing stays unchanged; on Android CameraX, ensure a recently
+      // triggered meter pulse has ~380–420 ms converge time so text isn't soft.
       final int settleMs;
       if (isIOS) {
         settleMs = needsFreshFocus ? 280 : 100;
@@ -917,16 +1185,26 @@ class _ScannerScreenState extends State<ScannerScreen>
       final afStopMs = stageSw.elapsedMilliseconds;
       stageSw.reset();
 
-      setState(() => _captureFlash = true);
+      // Keep the live camera preview visible while waiting for takePicture() —
+      // never cover the preview in solid white during CameraX capture latency.
       final file = await controller.takePicture();
       final takePicMs = stageSw.elapsedMilliseconds;
       stageSw.reset();
       if (!mounted) return;
       HapticFeedback.mediumImpact();
       setState(() {
-        _captureFlash = false;
+        _captureFlash = true;
         _state = ScannerState.success;
       });
+      // Brief non-blocking translucent shutter blink (80 ms) right as capture
+      // completes instead of a multi-hundred-ms solid white screen.
+      unawaited(
+        Future<void>.delayed(const Duration(milliseconds: 80), () {
+          if (mounted && _captureFlash) {
+            setState(() => _captureFlash = false);
+          }
+        }),
+      );
 
       // Copy off the volatile camera temp path before heavy processing.
       final stablePath = await _persistCapture(file.path);
@@ -1581,6 +1859,7 @@ class _ScannerScreenState extends State<ScannerScreen>
     final ready = _phase == _Phase.ready;
     final l10n = AppLocalizations.of(context);
     final bottomInset = MediaQuery.paddingOf(context).bottom;
+    _viewportSize = MediaQuery.sizeOf(context);
 
     return Scaffold(
       backgroundColor: Colors.black,
@@ -1590,11 +1869,11 @@ class _ScannerScreenState extends State<ScannerScreen>
           _viewport(),
           if (ready) ...[
             _documentHighlight(),
-            // Shutter white-flash (Photos / Lens style)
+            // Subtle brief shutter blink (never opaque white over Capturing…)
             IgnorePointer(
               child: AnimatedOpacity(
-                opacity: _captureFlash ? 1 : 0,
-                duration: const Duration(milliseconds: 70),
+                opacity: _captureFlash ? 0.35 : 0,
+                duration: const Duration(milliseconds: 60),
                 child: const ColoredBox(color: Colors.white),
               ),
             ),
