@@ -292,6 +292,10 @@ class _HighlightPainter extends CustomPainter {
       points.add(p);
     }
 
+    // Never paint a degenerate, crossed, or mostly off-screen polygon that
+    // collapses into disconnected top/bottom diagonal lines.
+    if (!isProjectedQuadValid(points, size)) return;
+
     final path = Path()..addPolygon(points, true);
 
     // ---- Interior wash - just enough to read as "this is the document" -----
@@ -498,4 +502,155 @@ Rect? projectDocumentBounds({
     mapped.add(p);
   }
   return Rect.fromPoints(mapped[0], mapped[1]);
+}
+
+/// Computes the normalized (`0..1`) upright rectangle inside [analysisSize]
+/// that is actually visible inside [canvasSize] after [mapAnalysisToPreviewPoint]
+/// and `BoxFit.cover` cropping of [sourceSize].
+Rect visibleAnalysisRect({
+  required Size sourceSize,
+  required Size? analysisSize,
+  required Size canvasSize,
+}) {
+  if (canvasSize.isEmpty || sourceSize.isEmpty) {
+    return const Rect.fromLTRB(0, 0, 1, 1);
+  }
+  final double fit = math.max(
+    canvasSize.width / sourceSize.width,
+    canvasSize.height / sourceSize.height,
+  );
+  final double w = sourceSize.width * fit;
+  final double h = sourceSize.height * fit;
+  if (w <= 0 || h <= 0) {
+    return const Rect.fromLTRB(0, 0, 1, 1);
+  }
+
+  final double pxMin = ((w - canvasSize.width) / (2 * w)).clamp(0.0, 0.5);
+  final double pxMax = 1.0 - pxMin;
+  final double pyMin = ((h - canvasSize.height) / (2 * h)).clamp(0.0, 0.5);
+  final double pyMax = 1.0 - pyMin;
+
+  double scaleX = 1.0;
+  double scaleY = 1.0;
+  if (analysisSize != null && !analysisSize.isEmpty) {
+    final previewAspect = sourceSize.width / sourceSize.height;
+    final analysisAspect = analysisSize.width / analysisSize.height;
+    if ((previewAspect - analysisAspect).abs() >= 1e-3) {
+      if (sourceSize.height >= sourceSize.width) {
+        scaleX = analysisAspect / previewAspect;
+      } else {
+        scaleY = previewAspect / analysisAspect;
+      }
+    }
+  }
+
+  final double axMin = (0.5 + (pxMin - 0.5) / scaleX).clamp(0.0, 1.0);
+  final double axMax = (0.5 + (pxMax - 0.5) / scaleX).clamp(0.0, 1.0);
+  final double ayMin = (0.5 + (pyMin - 0.5) / scaleY).clamp(0.0, 1.0);
+  final double ayMax = (0.5 + (pyMax - 0.5) / scaleY).clamp(0.0, 1.0);
+  if (axMax - axMin < 0.05 || ayMax - ayMin < 0.05) {
+    return const Rect.fromLTRB(0, 0, 1, 1);
+  }
+  return Rect.fromLTRB(axMin, ayMin, axMax, ayMax);
+}
+
+/// Returns true if the normalized upright [corners] represent a visible
+/// quadrilateral inside [visibleRect] (at least 2 corners and at least 3 edges
+/// visible), preventing off-screen wide surfaces from drawing isolated lines.
+bool isQuadVisibleInRect(
+  List<Offset> corners,
+  Rect visibleRect, {
+  double margin = 0.03,
+}) {
+  if (corners.length != 4) return false;
+  final expanded = Rect.fromLTRB(
+    visibleRect.left - margin,
+    visibleRect.top - margin,
+    visibleRect.right + margin,
+    visibleRect.bottom + margin,
+  );
+  int visibleCorners = 0;
+  int visibleEdges = 0;
+  for (int i = 0; i < 4; i++) {
+    final a = corners[i];
+    final b = corners[(i + 1) % 4];
+    if (!a.dx.isFinite || !a.dy.isFinite || !b.dx.isFinite || !b.dy.isFinite) {
+      return false;
+    }
+    if (expanded.contains(a)) visibleCorners++;
+    if (_segmentIntersectsRect(a, b, expanded)) visibleEdges++;
+  }
+  return visibleCorners >= 2 && visibleEdges >= 3;
+}
+
+/// Validates that 4 projected canvas-space [points] form a strictly convex,
+/// non-degenerate quadrilateral with at least 2 corners and 3 edges visible
+/// inside [canvasSize]. Prevents drawing stray diagonals or horizontal lines.
+@visibleForTesting
+bool isProjectedQuadValid(List<Offset> points, Size canvasSize) {
+  if (points.length != 4 || canvasSize.isEmpty) return false;
+  for (final p in points) {
+    if (!p.dx.isFinite || !p.dy.isFinite) return false;
+  }
+
+  // Strictly convex & non-self-intersecting (all 4 cross products share sign).
+  double? firstSign;
+  double area2 = 0.0;
+  for (int i = 0; i < 4; i++) {
+    final a = points[i];
+    final b = points[(i + 1) % 4];
+    final c = points[(i + 2) % 4];
+    if ((b - a).distance < 18.0) return false;
+    final cross = (b.dx - a.dx) * (c.dy - b.dy) - (b.dy - a.dy) * (c.dx - b.dx);
+    if (cross.abs() < 1e-3) return false;
+    firstSign ??= cross;
+    if (cross * firstSign <= 0) return false;
+    area2 += a.dx * b.dy - b.dx * a.dy;
+  }
+
+  final quadArea = area2.abs() * 0.5;
+  final canvasArea = canvasSize.width * canvasSize.height;
+  if (quadArea < canvasArea * 0.04) return false;
+
+  const double edgeTol = 12.0;
+  final viewRect = Rect.fromLTRB(
+    -edgeTol,
+    -edgeTol,
+    canvasSize.width + edgeTol,
+    canvasSize.height + edgeTol,
+  );
+  int visibleCorners = 0;
+  int visibleEdges = 0;
+  for (int i = 0; i < 4; i++) {
+    final a = points[i];
+    final b = points[(i + 1) % 4];
+    if (viewRect.contains(a)) visibleCorners++;
+    if (_segmentIntersectsRect(a, b, viewRect)) visibleEdges++;
+  }
+  return visibleCorners >= 2 && visibleEdges >= 3;
+}
+
+bool _segmentIntersectsRect(Offset a, Offset b, Rect r) {
+  double t0 = 0.0;
+  double t1 = 1.0;
+  final dx = b.dx - a.dx;
+  final dy = b.dy - a.dy;
+
+  bool clip(double p, double q) {
+    if (p == 0.0) return q >= 0.0;
+    final t = q / p;
+    if (p < 0.0) {
+      if (t > t1) return false;
+      if (t > t0) t0 = t;
+    } else {
+      if (t < t0) return false;
+      if (t < t1) t1 = t;
+    }
+    return true;
+  }
+
+  return clip(-dx, a.dx - r.left) &&
+      clip(dx, r.right - a.dx) &&
+      clip(-dy, a.dy - r.top) &&
+      clip(dy, r.bottom - a.dy);
 }
