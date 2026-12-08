@@ -18,7 +18,9 @@ permissions:
 
 jobs:
   build:
-    runs-on: macos-latest
+    # Use standard Intel macOS runner to avoid GitHub macOS arm64 runner
+    # acquisition timeouts while still cross-compiling arm64 iphoneos IPAs.
+    runs-on: macos-15-intel
 
     steps:
       - name: Checkout
