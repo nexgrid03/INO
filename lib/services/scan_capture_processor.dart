@@ -43,6 +43,10 @@ class ScanCaptureProcessor {
   /// never waste CPU decoding oversized 12 MP full-sensor camera captures.
   static const int kMaxCaptureDimension = 2000;
 
+  /// Canonical Android longest-side capture & PDF direct-embed limit (`2000 px`),
+  /// aligned with [_processAndroid] and [kMaxCaptureDimension].
+  static const int kAndroidMaxCaptureDimension = kMaxCaptureDimension;
+
   static const int _kJpegQuality = 92;
 
   static bool get _isAndroid =>
