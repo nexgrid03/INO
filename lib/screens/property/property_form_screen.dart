@@ -3,16 +3,13 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
-import '../../core/perf/image_decode.dart';
 import '../../data/reminder_store.dart';
 import '../../l10n/app_localizations.dart';
 import '../../models/area_unit.dart';
 import '../../models/currency.dart';
 import '../../models/property_models.dart';
 import '../../models/reminder_models.dart';
-import '../scan/document_crop_editor.dart';
 import '../../services/app_settings.dart';
-import '../../services/gallery_import_service.dart';
 import '../../services/property_store.dart';
 import '../../services/reminder_scheduler.dart';
 import '../../services/wallet_media_sync.dart';
@@ -21,10 +18,8 @@ import '../../theme/app_theme.dart';
 import '../../widgets/common/ino_background.dart';
 import '../../widgets/common/ino_time_picker.dart';
 import '../../widgets/common/save_consent_sheet.dart';
-import '../../widgets/common/wallet_media_image.dart';
 import '../../widgets/dashboard/fade_slide_in.dart';
 import '../../widgets/divine_glass/divine_glass.dart';
-import '../../widgets/pressable_scale.dart';
 import '../../widgets/property/property_document_picker.dart';
 import '../../widgets/wallet_modules/module_kit.dart';
 
@@ -192,14 +187,6 @@ class _PropertyFormScreenState extends State<PropertyFormScreen> {
   }
 
   // ---- Actions -------------------------------------------------------------
-
-  Future<void> _pickImage() async {
-    final path = await GalleryImportService.instance.pickImage();
-    if (path == null || !mounted) return;
-    final cropped = await DocumentCropEditor.openOrKeep(context, path);
-    if (!mounted) return;
-    setState(() => _imagePath = cropped);
-  }
 
   Future<void> _pickType() async {
     final l10n = AppLocalizations.of(context);
@@ -521,13 +508,38 @@ class _PropertyFormScreenState extends State<PropertyFormScreen> {
                   child: ListView(
                     padding: const EdgeInsets.fromLTRB(16, AppSpacing.md, 16, 140),
                     children: [
-                // ---- Photo ----
+                // ---- Documents ----
                 FadeSlideIn(
-                  child: _PhotoPicker(
-                    imagePath: _imagePath,
-                    type: _type,
-                    onPick: _pickImage,
-                    onClear: () => setState(() => _imagePath = null),
+                  child: ModuleSection(
+                    title: l10n.t('documents'),
+                    icon: Icons.folder_copy_rounded,
+                    accent: const Color(0xFF0891B2),
+                    subtitle: l10n.t('propertyDocumentsSubtitle'),
+                    trailing: ModuleIconButton(
+                      icon: Icons.add_rounded,
+                      size: 34,
+                      tooltip: l10n.t('attach'),
+                      onTap: _addAttachment,
+                    ),
+                    children: [
+                      if (_attachments.isEmpty)
+                        Padding(
+                          padding: const EdgeInsets.symmetric(vertical: 6),
+                          child: Text(
+                            l10n.t('nothingAttachedYet'),
+                            style: AppText.caption
+                                .copyWith(color: palette.textFaint),
+                          ),
+                        )
+                      else
+                        for (var i = 0; i < _attachments.length; i++)
+                          _AttachmentRow(
+                            attachment: _attachments[i],
+                            onRemove: () => setState(() {
+                              _attachments = [..._attachments]..removeAt(i);
+                            }),
+                          ),
+                    ],
                   ),
                 ),
                 const SizedBox(height: AppSpacing.md),
@@ -936,43 +948,6 @@ class _PropertyFormScreenState extends State<PropertyFormScreen> {
                 ),
                 const SizedBox(height: AppSpacing.md),
 
-                // ---- Documents ----
-                FadeSlideIn(
-                  delay: const Duration(milliseconds: 240),
-                  child: ModuleSection(
-                    title: l10n.t('documents'),
-                    icon: Icons.folder_copy_rounded,
-                    accent: const Color(0xFF0891B2),
-                    subtitle: l10n.t('propertyDocumentsSubtitle'),
-                    trailing: ModuleIconButton(
-                      icon: Icons.add_rounded,
-                      size: 34,
-                      tooltip: l10n.t('attach'),
-                      onTap: _addAttachment,
-                    ),
-                    children: [
-                      if (_attachments.isEmpty)
-                        Padding(
-                          padding: const EdgeInsets.symmetric(vertical: 6),
-                          child: Text(
-                            l10n.t('nothingAttachedYet'),
-                            style: AppText.caption
-                                .copyWith(color: palette.textFaint),
-                          ),
-                        )
-                      else
-                        for (var i = 0; i < _attachments.length; i++)
-                          _AttachmentRow(
-                            attachment: _attachments[i],
-                            onRemove: () => setState(() {
-                              _attachments = [..._attachments]..removeAt(i);
-                            }),
-                          ),
-                    ],
-                  ),
-                ),
-                const SizedBox(height: AppSpacing.md),
-
                 // ---- Reminder (Optional) ----
                 FadeSlideIn(
                   delay: const Duration(milliseconds: 270),
@@ -1121,99 +1096,6 @@ class _SaveBar extends StatelessWidget {
       child: SafeArea(
         top: false,
         child: GradientButton(label: label, busy: busy, onTap: onSave),
-      ),
-    );
-  }
-}
-
-/// The photo well at the top of the form: tap to pick, tap the badge to clear.
-class _PhotoPicker extends StatelessWidget {
-  const _PhotoPicker({
-    required this.imagePath,
-    required this.type,
-    required this.onPick,
-    required this.onClear,
-  });
-
-  final String? imagePath;
-  final PropertyType type;
-  final VoidCallback onPick;
-  final VoidCallback onClear;
-
-  @override
-  Widget build(BuildContext context) {
-    final palette = AppPalette.of(context);
-    final l10n = AppLocalizations.of(context);
-    // Path-only check: `existsSync()` was a blocking disk stat run on the UI
-    // thread on every build of this form.
-    final has = imagePath != null && imagePath!.isNotEmpty;
-    return PressableScale(
-      pressedScale: 0.99,
-      child: GestureDetector(
-        onTap: onPick,
-        behavior: HitTestBehavior.opaque,
-        child: Container(
-          height: 168,
-          clipBehavior: Clip.antiAlias,
-          decoration: BoxDecoration(
-            color: palette.surfaceVariant,
-            borderRadius: BorderRadius.circular(AppRadius.card),
-            border: Border.all(color: palette.border),
-          ),
-          child: Stack(
-            fit: StackFit.expand,
-            children: [
-              if (has)
-                WalletMediaImage(
-                  path: imagePath,
-                  fit: BoxFit.cover,
-                  // Preview band is 168px tall — decode to that, not to the
-                  // full camera resolution of the photo just picked.
-                  cacheHeight: context.decodeWidthFor(168),
-                  fallback: const SizedBox.shrink(),
-                )
-              else
-                Center(
-                  child: Column(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      Container(
-                        width: 54,
-                        height: 54,
-                        decoration: BoxDecoration(
-                          shape: BoxShape.circle,
-                          gradient: AppColors.brandGradient,
-                          boxShadow: AppShadows.glow(AppColors.primaryGreen,
-                              opacity: 0.25),
-                        ),
-                        child: const Icon(Icons.add_a_photo_rounded,
-                            color: Colors.white, size: 24),
-                      ),
-                      const SizedBox(height: 10),
-                      Text(l10n.t('addPropertyPhoto'),
-                          style: AppText.subtitle
-                              .copyWith(color: palette.textPrimary)),
-                      const SizedBox(height: 2),
-                      Text(l10n.t('propertyPhotoOptional'),
-                          style: AppText.caption
-                              .copyWith(color: palette.textSecondary)),
-                    ],
-                  ),
-                ),
-              if (has)
-                Positioned(
-                  top: 10,
-                  right: 10,
-                  child: ModuleIconButton(
-                    icon: Icons.close_rounded,
-                    size: 34,
-                    tooltip: l10n.t('removePhoto'),
-                    onTap: onClear,
-                  ),
-                ),
-            ],
-          ),
-        ),
       ),
     );
   }
