@@ -1,5 +1,7 @@
 import 'dart:async';
 
+import 'package:flutter/foundation.dart'
+    show TargetPlatform, defaultTargetPlatform, kIsWeb;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
@@ -484,6 +486,8 @@ class _PropertyFormScreenState extends State<PropertyFormScreen> {
     final l10n = AppLocalizations.of(context);
     final glass = divineGlassEnabled(context);
     final symbol = _currency.symbol;
+    final basicPriceSymbol =
+        (!kIsWeb && defaultTargetPlatform == TargetPlatform.iOS) ? '₹' : symbol;
     return Scaffold(
       backgroundColor: palette.bg,
       body: InoBackground(
@@ -599,7 +603,7 @@ class _PropertyFormScreenState extends State<PropertyFormScreen> {
                               label: l10n.t('purchasePrice'),
                               controller: _purchasePrice,
                               hint: '0',
-                              prefixText: '$symbol ',
+                              prefixText: '$basicPriceSymbol ',
                               keyboardType: const TextInputType.numberWithOptions(
                                   decimal: true),
                             ),
@@ -610,7 +614,7 @@ class _PropertyFormScreenState extends State<PropertyFormScreen> {
                               label: l10n.t('currentValue'),
                               controller: _currentValue,
                               hint: '0',
-                              prefixText: '$symbol ',
+                              prefixText: '$basicPriceSymbol ',
                               keyboardType: const TextInputType.numberWithOptions(
                                   decimal: true),
                             ),
