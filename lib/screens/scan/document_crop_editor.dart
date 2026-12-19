@@ -11,6 +11,45 @@ import '../../services/document_crop_service.dart';
 import '../../theme/app_theme.dart';
 import '../../widgets/common/ino_loader.dart';
 
+/// Outcome of a single crop step when [DocumentCropEditor.openForBatch] is used.
+enum DocumentCropStatus {
+  /// User confirmed the crop (or kept full frame) and produced [path].
+  applied,
+
+  /// User cancelled / skipped cropping the current image.
+  skipped,
+
+  /// User requested to go back to the previous image in the batch.
+  back,
+
+  /// User cancelled the entire multi-image batch.
+  cancelBatch,
+
+  /// Image file was missing, corrupt, or unreadable.
+  corrupt,
+}
+
+/// Structured result returned by [DocumentCropEditor.openForBatch].
+class DocumentCropResult {
+  const DocumentCropResult._({
+    required this.status,
+    this.path,
+  });
+
+  const DocumentCropResult.applied(String path)
+      : this._(status: DocumentCropStatus.applied, path: path);
+  const DocumentCropResult.skipped()
+      : this._(status: DocumentCropStatus.skipped);
+  const DocumentCropResult.back() : this._(status: DocumentCropStatus.back);
+  const DocumentCropResult.cancelBatch()
+      : this._(status: DocumentCropStatus.cancelBatch);
+  const DocumentCropResult.corrupt()
+      : this._(status: DocumentCropStatus.corrupt);
+
+  final DocumentCropStatus status;
+  final String? path;
+}
+
 /// A document crop editor with four draggable corner handles, four draggable
 /// edge border lines, and live perspective preview.
 ///
@@ -19,9 +58,36 @@ import '../../widgets/common/ino_loader.dart';
 /// ([DocumentCropService.rectify]) that maps the quadrilateral onto a straight
 /// rectangle. Returns the cropped file path via `Navigator.pop`, or null if cancelled.
 class DocumentCropEditor extends StatefulWidget {
-  const DocumentCropEditor({super.key, required this.imagePath});
+  const DocumentCropEditor({
+    super.key,
+    required this.imagePath,
+    this.title,
+    this.canGoBack = false,
+    this.showBatchCancel = false,
+    this.cancelLabel,
+    this.applyLabel,
+    this.returnStructuredResult = false,
+  });
 
   final String imagePath;
+
+  /// Optional custom AppBar title (e.g. `Crop 1 of 3` in batch mode).
+  final String? title;
+
+  /// When true (batch index > 0), leading button navigates back to previous image.
+  final bool canGoBack;
+
+  /// When true, displays a clear "Cancel all" action to abort the entire batch.
+  final bool showBatchCancel;
+
+  /// Optional override for the bottom cancel button label (e.g. `Skip`).
+  final String? cancelLabel;
+
+  /// Optional override for the primary apply button label.
+  final String? applyLabel;
+
+  /// When true, pops [DocumentCropResult] instead of `String?`.
+  final bool returnStructuredResult;
 
   /// Opens [DocumentCropEditor] for [imagePath] and returns the cropped path,
   /// or falls back to [imagePath] if the user cancels cropping.
@@ -35,6 +101,32 @@ class DocumentCropEditor extends StatefulWidget {
       ),
     );
     return cropped ?? imagePath;
+  }
+
+  /// Opens [DocumentCropEditor] for one image in a single or multi-document
+  /// session, returning a structured [DocumentCropResult] distinguishing Apply,
+  /// Skip/Cancel, Back, Cancel Batch, and Corrupt file errors.
+  static Future<DocumentCropResult> openForBatch(
+    BuildContext context,
+    String imagePath, {
+    required int index,
+    required int total,
+  }) async {
+    final isBatch = total > 1;
+    final result = await Navigator.of(context).push<DocumentCropResult>(
+      MaterialPageRoute(
+        builder: (_) => DocumentCropEditor(
+          imagePath: imagePath,
+          title: isBatch ? 'Crop ${index + 1} of $total' : null,
+          canGoBack: isBatch && index > 0,
+          showBatchCancel: isBatch,
+          cancelLabel: isBatch ? 'Skip' : null,
+          applyLabel: isBatch && index < total - 1 ? 'Apply & Next' : null,
+          returnStructuredResult: true,
+        ),
+      ),
+    );
+    return result ?? const DocumentCropResult.skipped();
   }
 
   /// True when [path] is a raster image format supported by the crop editor.
@@ -55,6 +147,7 @@ class _DocumentCropEditorState extends State<DocumentCropEditor> {
   /// Corners normalized to 0..1 in image space, ordered TL, TR, BR, BL.
   List<Offset> _corners = _defaultCorners();
   Size? _imageSize;
+  bool _loadError = false;
   bool _busy = false;
 
   static List<Offset> _defaultCorners() => const [
@@ -71,6 +164,17 @@ class _DocumentCropEditorState extends State<DocumentCropEditor> {
       c[2] == const Offset(1.0, 1.0) &&
       c[3] == const Offset(0.0, 1.0);
 
+  void _popResult(DocumentCropResult result) {
+    if (!mounted) return;
+    if (widget.returnStructuredResult) {
+      Navigator.of(context).pop(result);
+    } else {
+      Navigator.of(context).pop(
+        result.status == DocumentCropStatus.applied ? result.path : null,
+      );
+    }
+  }
+
   @override
   void initState() {
     super.initState();
@@ -78,12 +182,23 @@ class _DocumentCropEditorState extends State<DocumentCropEditor> {
   }
 
   /// Reads the capture's pixel dimensions without materializing the whole bitmap.
+  /// Marks [_loadError] when the file is missing, empty, or corrupt so the UI
+  /// recovers safely instead of crashing or silently producing a broken crop.
   Future<void> _loadSize() async {
     ui.ImmutableBuffer? buffer;
     ui.ImageDescriptor? descriptor;
     try {
+      final file = File(widget.imagePath);
+      if (!file.existsSync() || file.lengthSync() <= 0) {
+        if (mounted) setState(() => _loadError = true);
+        return;
+      }
       buffer = await ui.ImmutableBuffer.fromFilePath(widget.imagePath);
       descriptor = await ui.ImageDescriptor.encoded(buffer);
+      if (descriptor.width <= 0 || descriptor.height <= 0) {
+        if (mounted) setState(() => _loadError = true);
+        return;
+      }
       final size = Size(
         descriptor.width.toDouble(),
         descriptor.height.toDouble(),
@@ -91,7 +206,7 @@ class _DocumentCropEditorState extends State<DocumentCropEditor> {
       if (!mounted) return;
       setState(() => _imageSize = size);
     } catch (_) {
-      if (mounted) setState(() => _imageSize = const Size(1, 1.4));
+      if (mounted) setState(() => _loadError = true);
     } finally {
       descriptor?.dispose();
       buffer?.dispose();
@@ -104,10 +219,10 @@ class _DocumentCropEditorState extends State<DocumentCropEditor> {
   }
 
   Future<void> _apply() async {
-    if (_busy) return;
+    if (_busy || _loadError) return;
     if (_isFullImage(_corners)) {
       HapticFeedback.mediumImpact();
-      Navigator.of(context).pop(widget.imagePath);
+      _popResult(DocumentCropResult.applied(widget.imagePath));
       return;
     }
     setState(() => _busy = true);
@@ -126,7 +241,7 @@ class _DocumentCropEditorState extends State<DocumentCropEditor> {
       return;
     }
     HapticFeedback.mediumImpact();
-    Navigator.of(context).pop(cropped);
+    _popResult(DocumentCropResult.applied(cropped));
   }
 
   /// The rect the image occupies inside [available] when fitted with `contain`,
@@ -164,22 +279,93 @@ class _DocumentCropEditorState extends State<DocumentCropEditor> {
         ),
         elevation: 0,
         leading: IconButton(
-          icon: const Icon(Icons.close_rounded, color: Colors.white),
-          onPressed: _busy ? null : () => Navigator.of(context).pop(),
-        ),
-        title: Text(l10n.t('crop')),
-        actions: [
-          IconButton(
-            tooltip: l10n.t('reset'),
-            icon: const Icon(Icons.crop_free_rounded, color: Colors.white),
-            onPressed: _busy ? null : _reset,
+          icon: Icon(
+            widget.canGoBack ? Icons.arrow_back_rounded : Icons.close_rounded,
+            color: Colors.white,
           ),
+          tooltip: widget.canGoBack ? 'Previous image' : l10n.t('cancel'),
+          onPressed: _busy
+              ? null
+              : () => _popResult(
+                    widget.canGoBack
+                        ? const DocumentCropResult.back()
+                        : widget.showBatchCancel
+                            ? const DocumentCropResult.cancelBatch()
+                            : const DocumentCropResult.skipped(),
+                  ),
+        ),
+        title: Text(widget.title ?? l10n.t('crop')),
+        actions: [
+          if (widget.showBatchCancel)
+            TextButton(
+              onPressed: _busy
+                  ? null
+                  : () => _popResult(const DocumentCropResult.cancelBatch()),
+              child: const Text(
+                'Cancel all',
+                style: TextStyle(
+                  color: Colors.white70,
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+            ),
+          if (!_loadError)
+            IconButton(
+              tooltip: l10n.t('reset'),
+              icon: const Icon(Icons.crop_free_rounded, color: Colors.white),
+              onPressed: _busy ? null : _reset,
+            ),
         ],
       ),
-      body: _imageSize == null
+      body: _loadError
           ? Center(
-              child: InoLoader(color: AppColors.primaryGreen))
-          : LayoutBuilder(
+              child: Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 28),
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    const Icon(
+                      Icons.broken_image_rounded,
+                      color: Colors.white70,
+                      size: 52,
+                    ),
+                    const SizedBox(height: 14),
+                    const Text(
+                      'Unable to open this image',
+                      style: TextStyle(
+                        color: Colors.white,
+                        fontSize: 17,
+                        fontWeight: FontWeight.w700,
+                      ),
+                      textAlign: TextAlign.center,
+                    ),
+                    const SizedBox(height: 6),
+                    const Text(
+                      'The file may be corrupted or in an unsupported format.',
+                      style: TextStyle(
+                        color: Colors.white70,
+                        fontSize: 13.5,
+                      ),
+                      textAlign: TextAlign.center,
+                    ),
+                    const SizedBox(height: 20),
+                    FilledButton(
+                      onPressed: () =>
+                          _popResult(const DocumentCropResult.corrupt()),
+                      style: FilledButton.styleFrom(
+                        backgroundColor: AppColors.primaryGreen,
+                        shape: const StadiumBorder(),
+                      ),
+                      child: Text(widget.showBatchCancel ? 'Skip image' : 'Close'),
+                    ),
+                  ],
+                ),
+              ),
+            )
+          : _imageSize == null
+              ? Center(
+                  child: InoLoader(color: AppColors.primaryGreen))
+              : LayoutBuilder(
               builder: (context, constraints) {
                 final available =
                     Size(constraints.maxWidth, constraints.maxHeight);
@@ -336,7 +522,7 @@ class _DocumentCropEditorState extends State<DocumentCropEditor> {
                 );
               },
             ),
-      bottomNavigationBar: _imageSize == null
+      bottomNavigationBar: _imageSize == null || _loadError
           ? null
           : SafeArea(
               child: Padding(
@@ -345,19 +531,22 @@ class _DocumentCropEditorState extends State<DocumentCropEditor> {
                   children: [
                     Expanded(
                       child: OutlinedButton(
-                        onPressed:
-                            _busy ? null : () => Navigator.of(context).pop(),
+                        onPressed: _busy
+                            ? null
+                            : () => _popResult(
+                                  const DocumentCropResult.skipped(),
+                                ),
                         style: OutlinedButton.styleFrom(
                           foregroundColor: Colors.white,
                           backgroundColor:
                               Colors.white.withValues(alpha: 0.08),
                           side: BorderSide(
                               color:
-                                   AppColors.tealPale.withValues(alpha: 0.45)),
+                                  AppColors.tealPale.withValues(alpha: 0.45)),
                           padding: const EdgeInsets.symmetric(vertical: 14),
                           shape: const StadiumBorder(),
                         ),
-                        child: Text(l10n.t('cancel')),
+                        child: Text(widget.cancelLabel ?? l10n.t('cancel')),
                       ),
                     ),
                     const SizedBox(width: 12),
@@ -371,8 +560,10 @@ class _DocumentCropEditorState extends State<DocumentCropEditor> {
                           shape: const StadiumBorder(),
                         ),
                         icon: const Icon(Icons.check_rounded),
-                        label: Text(l10n.t('applyCrop'),
-                            style: const TextStyle(fontWeight: FontWeight.w700)),
+                        label: Text(
+                          widget.applyLabel ?? l10n.t('applyCrop'),
+                          style: const TextStyle(fontWeight: FontWeight.w700),
+                        ),
                       ),
                     ),
                   ],

@@ -12,6 +12,7 @@ import '../../models/currency.dart';
 import '../../models/property_models.dart';
 import '../../models/reminder_models.dart';
 import '../../services/app_settings.dart';
+import '../../services/property_attachment_uploader.dart';
 import '../../services/property_store.dart';
 import '../../services/reminder_scheduler.dart';
 import '../../services/wallet_media_sync.dart';
@@ -310,10 +311,10 @@ class _PropertyFormScreenState extends State<PropertyFormScreen> {
   }
 
   Future<void> _addAttachment() async {
-    final attachment = await showPropertyAttachmentPicker(context);
-    if (attachment == null || !mounted) return;
+    final attachments = await showPropertyAttachmentsPicker(context);
+    if (attachments.isEmpty || !mounted) return;
     setState(() {
-      _attachments = [..._attachments, attachment];
+      _attachments = [..._attachments, ...attachments];
     });
   }
 
@@ -356,14 +357,49 @@ class _PropertyFormScreenState extends State<PropertyFormScreen> {
     // cache directory. Without this the row synced fine and the pictures did
     // not exist anywhere but here — see [WalletMediaSync].
     final imagePath = await WalletMediaSync.instance.ensureUploaded(_imagePath);
-    final uploadedAttachments = <PropertyAttachment>[];
-    for (final a in _attachments) {
-      final remote = await WalletMediaSync.instance.ensureUploaded(a.path);
-      uploadedAttachments.add(remote == a.path ? a : a.copyWith(path: remote));
+    var uploadResult = await uploadPropertyAttachments(_attachments);
+    if (mounted) {
+      setState(() {
+        if (imagePath != _imagePath) _imagePath = imagePath;
+        _attachments = uploadResult.allAttachments;
+      });
     }
-    if (mounted && imagePath != _imagePath) {
-      setState(() => _imagePath = imagePath);
+
+    // Never silently ignore partial upload failures: offer retrying ONLY the
+    // failed documents (already-uploaded items are remote and will not duplicate).
+    while (uploadResult.hasFailures) {
+      if (!mounted) return;
+      final retry = await showDialog<bool>(
+        context: context,
+        barrierDismissible: false,
+        builder: (ctx) => AlertDialog(
+          title: const Text('Some documents failed to upload'),
+          content: Text(
+            '${uploadResult.succeeded.length} uploaded, '
+            '${uploadResult.failed.length} failed. '
+            'Retry failed documents without duplicating uploaded ones, '
+            'or save locally for now.',
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.of(ctx).pop(false),
+              child: const Text('Save locally'),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.of(ctx).pop(true),
+              child: const Text('Retry failed'),
+            ),
+          ],
+        ),
+      );
+      if (retry != true || !mounted) break;
+      uploadResult = await uploadPropertyAttachments(_attachments);
+      if (mounted) {
+        setState(() => _attachments = uploadResult.allAttachments);
+      }
     }
+    if (!mounted) return;
+    final uploadedAttachments = uploadResult.allAttachments;
 
     final property = Property(
       id: widget.existing?.id ?? _store.newId('prop'),
@@ -539,9 +575,12 @@ class _PropertyFormScreenState extends State<PropertyFormScreen> {
                         for (var i = 0; i < _attachments.length; i++)
                           _AttachmentRow(
                             attachment: _attachments[i],
-                            onRemove: () => setState(() {
-                              _attachments = [..._attachments]..removeAt(i);
-                            }),
+                            onRemove: () {
+                              cleanupTempCropFile(_attachments[i].path);
+                              setState(() {
+                                _attachments = [..._attachments]..removeAt(i);
+                              });
+                            },
                           ),
                     ],
                   ),
