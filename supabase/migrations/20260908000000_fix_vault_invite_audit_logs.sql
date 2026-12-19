@@ -21,7 +21,7 @@ CREATE POLICY "vault_invite_audit_logs: owner select" ON public.vault_invite_aud
 CREATE INDEX IF NOT EXISTS vault_invite_audit_logs_caller_time_idx
   ON public.vault_invite_audit_logs (caller_id, created_at DESC);
 
-GRANT ALL ON public.vault_invite_audit_logs TO authenticated;
+GRANT SELECT ON public.vault_invite_audit_logs TO authenticated;
 GRANT ALL ON public.vault_invite_audit_logs TO service_role;
 
 -- 2. Resilient invite_ino_user_to_vault RPC
