@@ -1,6 +1,8 @@
 import 'dart:async';
 import 'dart:developer' as developer;
 
+import 'package:flutter/foundation.dart'
+    show TargetPlatform, defaultTargetPlatform, kIsWeb;
 import 'package:flutter/material.dart';
 
 import '../../models/scan_models.dart';
@@ -211,7 +213,10 @@ class _ScanFlowScreenState extends State<ScanFlowScreen> {
           onRetake: _recapture,
           onAddPage: () async {
             if (!mounted) return;
+            final isAndroid =
+                !kIsWeb && defaultTargetPlatform == TargetPlatform.android;
             String? newPage;
+            List<String>? newPages;
             await Navigator.of(context).push(
               MaterialPageRoute(
                 builder: (ctx) => ScannerScreen(
@@ -227,7 +232,11 @@ class _ScanFlowScreenState extends State<ScanFlowScreen> {
                     }
                   },
                   onCompleted: (pdf, pages) {
-                    newPage = pages.isNotEmpty ? pages.last : pdf;
+                    if (isAndroid && pages.isNotEmpty) {
+                      newPages = List<String>.from(pages);
+                    } else {
+                      newPage = pages.isNotEmpty ? pages.last : pdf;
+                    }
                     if (ctx.mounted && Navigator.of(ctx).canPop()) {
                       Navigator.of(ctx).pop();
                     }
@@ -235,7 +244,15 @@ class _ScanFlowScreenState extends State<ScanFlowScreen> {
                 ),
               ),
             );
-            if (newPage != null && mounted) {
+            if (isAndroid &&
+                newPages != null &&
+                newPages!.isNotEmpty &&
+                mounted) {
+              setState(() {
+                _pages = [...?_pages, ...newPages!];
+                _capturePath = newPages!.last;
+              });
+            } else if (newPage != null && mounted) {
               setState(() {
                 _pages = [...?_pages, newPage!];
                 _capturePath = newPage;
