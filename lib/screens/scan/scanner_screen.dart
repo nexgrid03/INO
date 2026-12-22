@@ -9,12 +9,15 @@ import 'package:flutter/foundation.dart'
     show defaultTargetPlatform, kIsWeb, TargetPlatform, visibleForTesting;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:google_mlkit_document_scanner/google_mlkit_document_scanner.dart'
+    show ScannerMode;
 
 import '../../l10n/app_localizations.dart';
 import '../../models/document_frame_reading.dart';
 import '../../models/scan_models.dart';
 import '../../services/camera_permission_service.dart';
 import '../../services/document_detection_tracker.dart';
+import '../../services/document_scanner_service.dart';
 import '../../services/gallery_import_service.dart';
 import '../../services/image_enhancer.dart';
 import '../../services/ios_vision_scanner_service.dart';
@@ -97,6 +100,8 @@ class _ScannerScreenState extends State<ScannerScreen>
   bool _blockBootstrap = false;
   bool _isBootstrapping = false;
   bool _isRequestingPermission = false;
+  bool _androidMlKitAttempted = false;
+  bool _androidMlKitActive = false;
   /// Prevents Continue / dispose from double-disposing the camera (iOS crash).
   bool _cameraTeardownStarted = false;
   bool _committing = false;
@@ -144,11 +149,88 @@ class _ScannerScreenState extends State<ScannerScreen>
   static const Duration _kNativeRecoveryProbeInterval =
       Duration(milliseconds: 300);
 
+  bool get _isAndroid =>
+      !kIsWeb && defaultTargetPlatform == TargetPlatform.android;
+
   @override
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
-    _bootstrap();
+    if (_isAndroid) {
+      _blockBootstrap = true;
+      _androidMlKitActive = true;
+      unawaited(_launchAndroidMlKitScanner());
+    } else {
+      _bootstrap();
+    }
+  }
+
+  /// Android-only Google ML Kit Document Scanner entry point (full mode,
+  /// multi-page, gallery import, JPEG output). Launches strictly once per scan
+  /// session without starting CameraX. User cancellation closes the scanner
+  /// cleanly; unsupported/offline/downloading errors fall back automatically
+  /// to the existing in-app Android camera scanner.
+  Future<void> _launchAndroidMlKitScanner() async {
+    if (_androidMlKitAttempted || !mounted || _cameraTeardownStarted) return;
+    _androidMlKitAttempted = true;
+    _androidMlKitActive = true;
+    _blockBootstrap = true;
+
+    List<String>? pages;
+    try {
+      pages = await DocumentScannerService.instance.scanPages(
+        pageLimit: 20,
+        allowGalleryImport: true,
+        mode: ScannerMode.full,
+      );
+    } catch (e) {
+      if (!mounted || _cameraTeardownStarted) return;
+      developer.log(
+        'Android ML Kit Document Scanner unavailable, falling back to in-app camera: $e',
+        name: 'scan',
+      );
+      _androidMlKitActive = false;
+      _blockBootstrap = false;
+      if (!DocumentScannerService.isMissingPluginError(e)) {
+        _snack(DocumentScannerService.fallbackMessageForError(e));
+      }
+      await _bootstrap();
+      return;
+    }
+
+    if (!mounted || _cameraTeardownStarted) return;
+    _androidMlKitActive = false;
+
+    if (pages == null || pages.isEmpty) {
+      // User cancelled ML Kit: close scanner and NEVER open the fallback camera.
+      _blockBootstrap = true;
+      widget.onClose();
+      return;
+    }
+
+    // Commit straight into the existing app flow (no second review screen),
+    // matching the exact onCompleted(pdfPath, pages) / onCaptured(pdfPath)
+    // contract (including a 1-page PDF for single-page scans).
+    setState(() {
+      _scannedPages
+        ..clear()
+        ..addAll(pages!);
+      _buildingPdf = true;
+    });
+    try {
+      final pdfPath = await ScanPdfService.instance.buildPdf(pages);
+      if (!mounted || _cameraTeardownStarted) return;
+      setState(() => _buildingPdf = false);
+      await _safeCommitResult(pdfPath);
+    } catch (e) {
+      if (!mounted || _cameraTeardownStarted) return;
+      developer.log(
+        'PDF assembly after ML Kit scan failed, falling back to first page: $e',
+        name: 'scan',
+      );
+      setState(() => _buildingPdf = false);
+      await _safeCommitResult(pages.first);
+    }
   }
 
   @override
@@ -195,7 +277,9 @@ class _ScannerScreenState extends State<ScannerScreen>
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    if (_isRequestingPermission || _captureSessionBusy) return;
+    if (_androidMlKitActive || _isRequestingPermission || _captureSessionBusy) {
+      return;
+    }
 
     final isIOS = !kIsWeb && defaultTargetPlatform == TargetPlatform.iOS;
     final controller = _controller;
@@ -1588,6 +1672,7 @@ class _ScannerScreenState extends State<ScannerScreen>
         fit: StackFit.expand,
         children: [
           _viewport(),
+          if (!ready && _buildingPdf) const _BuildingPdfScrim(),
           if (ready) ...[
             _documentHighlight(),
             // Shutter white-flash (Photos / Lens style)

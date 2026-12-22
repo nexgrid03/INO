@@ -1005,6 +1005,8 @@ void main() {
     late CameraPlatform originalCameraPlatform;
     late _FakeCameraPlatform fakeCamera;
     const permChannel = MethodChannel('flutter.baseflow.com/permissions/methods');
+    const mlKitDocScannerChannel =
+        MethodChannel('google_mlkit_document_scanner');
 
     setUp(() {
       originalCameraPlatform = CameraPlatform.instance;
@@ -1020,6 +1022,12 @@ void main() {
         }
         return null;
       });
+      // Exercise the in-app camera path deterministically inside FakeAsync
+      // without waiting on an unmocked ML Kit platform channel.
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(mlKitDocScannerChannel, (call) async {
+        throw MissingPluginException('No ML Kit plugin in widget test');
+      });
       ScannerScreen.clearCameraCache();
     });
 
@@ -1027,6 +1035,8 @@ void main() {
       CameraPlatform.instance = originalCameraPlatform;
       TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
           .setMockMethodCallHandler(permChannel, null);
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(mlKitDocScannerChannel, null);
       ScanCaptureProcessor.nativeStillDetectorOverride = null;
       ScannerScreen.clearCameraCache();
     });
