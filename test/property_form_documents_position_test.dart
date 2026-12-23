@@ -4,6 +4,7 @@ import 'package:inoapp/l10n/app_localizations.dart';
 import 'package:inoapp/models/property_models.dart';
 import 'package:inoapp/screens/property/property_form_screen.dart';
 import 'package:inoapp/theme/app_theme.dart';
+import 'package:inoapp/widgets/wallet_modules/module_kit.dart';
 
 Widget _wrap(Widget child) => MaterialApp(
       theme: AppTheme.light,
@@ -17,7 +18,7 @@ void main() {
 
   group('PropertyFormScreen top Documents section replacement', () {
     testWidgets(
-      'replaces Add a property photo card with single Documents section above Basic Information without overflow',
+      'keeps always-open Documents section above Basic Information with no photo card and no overflow',
       (tester) async {
         // Test on a compact 360x740 mobile viewport to guard against overflow.
         tester.view.physicalSize = const Size(360, 740);
@@ -33,7 +34,7 @@ void main() {
         expect(find.text('Optional, but it makes the card yours'), findsNothing);
         expect(find.byIcon(Icons.add_a_photo_rounded), findsNothing);
 
-        // 2. Documents section appears at the top, above Basic information.
+        // 2. Documents section appears at the top, always open, above Basic information.
         final documentsFinder = find.text('Documents');
         final basicsFinder = find.text('Basic information');
         expect(documentsFinder, findsOneWidget);
@@ -42,12 +43,31 @@ void main() {
         expect(find.byIcon(Icons.add_rounded), findsOneWidget);
         expect(find.text('Nothing attached yet.'), findsOneWidget);
 
+        // Documents uses always-open ModuleSection (no chevron, no Optional label).
+        final docsSection = find.ancestor(
+          of: documentsFinder,
+          matching: find.byType(ModuleSection),
+        );
+        expect(docsSection, findsOneWidget);
+        expect(
+          find.descendant(
+            of: docsSection,
+            matching: find.byIcon(Icons.keyboard_arrow_down_rounded),
+          ),
+          findsNothing,
+        );
+        expect(
+          find.descendant(of: docsSection, matching: find.text('Optional')),
+          findsNothing,
+        );
+
         final documentsTop = tester.getTopLeft(documentsFinder).dy;
         final basicsTop = tester.getTopLeft(basicsFinder).dy;
         expect(
           documentsTop,
           lessThan(basicsTop),
-          reason: 'Documents section must replace the top photo card above Basic information',
+          reason:
+              'Documents section must stay at the top above Basic information',
         );
 
         // 3. Plus (+) button opens the existing document attachment flow.
@@ -64,7 +84,7 @@ void main() {
         await tester.pump(const Duration(milliseconds: 400));
 
         // 4. Scroll through the entire form to verify no second Documents
-        //    section exists and Reminder, Notes, and Add Property remain intact.
+        //    section exists and Financial, Reminder, Notes, and Add Property remain intact.
         final scrollable = find.byType(Scrollable).first;
 
         await tester.scrollUntilVisible(
@@ -76,12 +96,12 @@ void main() {
         expect(find.text('Financial information'), findsOneWidget);
 
         await tester.scrollUntilVisible(
-          find.text('Reminder (Optional)'),
+          find.text('Reminder'),
           300,
           scrollable: scrollable,
         );
         await tester.pump(const Duration(milliseconds: 400));
-        expect(find.text('Reminder (Optional)'), findsOneWidget);
+        expect(find.text('Reminder'), findsOneWidget);
         // Old Documents section between Financial and Reminder must be gone.
         expect(find.text('Documents'), findsNothing);
         expect(find.byIcon(Icons.folder_copy_rounded), findsNothing);
@@ -101,7 +121,7 @@ void main() {
     );
 
     testWidgets(
-      'edit mode renders existing attachments in the top Documents section and supports removal',
+      'edit mode renders existing attachments immediately in the always-open top Documents section and supports removal',
       (tester) async {
         final existing = Property(
           id: 'prop_existing_1',
@@ -125,7 +145,7 @@ void main() {
         await tester.pumpWidget(_wrap(PropertyFormScreen(existing: existing)));
         await tester.pump(const Duration(milliseconds: 600));
 
-        // Top card is Documents showing the existing attachment (no photo card).
+        // Top card is always-open Documents showing the existing attachment (no photo card).
         expect(find.text('Add a property photo'), findsNothing);
         expect(find.text('Documents'), findsOneWidget);
         expect(find.text('Sale Deed.pdf'), findsOneWidget);
