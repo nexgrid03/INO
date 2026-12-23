@@ -20,6 +20,7 @@ import '../../theme/app_dimens.dart';
 import '../../theme/app_theme.dart';
 import '../../widgets/common/ino_background.dart';
 import '../../widgets/common/ino_time_picker.dart';
+import '../../widgets/common/liquid_glass.dart';
 import '../../widgets/common/save_consent_sheet.dart';
 import '../../widgets/dashboard/fade_slide_in.dart';
 import '../../widgets/divine_glass/divine_glass.dart';
@@ -42,9 +43,20 @@ class PropertyFormScreen extends StatefulWidget {
   State<PropertyFormScreen> createState() => _PropertyFormScreenState();
 }
 
+enum _PropertyOptionalSection {
+  location,
+  ownership,
+  legal,
+  financial,
+  reminder,
+  notes,
+}
+
 class _PropertyFormScreenState extends State<PropertyFormScreen> {
   final _formKey = GlobalKey<FormState>();
+  final _nameFieldKey = GlobalKey();
   final _store = PropertyStore.instance;
+  final Set<_PropertyOptionalSection> _expandedSections = {};
 
   // Basics
   final _name = TextEditingController();
@@ -310,6 +322,73 @@ class _PropertyFormScreenState extends State<PropertyFormScreen> {
     setState(() => _coOwners = [..._coOwners, result]);
   }
 
+  void _toggleSection(_PropertyOptionalSection section) {
+    HapticFeedback.selectionClick();
+    setState(() {
+      if (!_expandedSections.remove(section)) {
+        _expandedSections.add(section);
+      }
+    });
+  }
+
+  String? _locationSummary() {
+    final fields = [_address, _city, _state, _country, _pin, _maps];
+    final count = fields.where((c) => c.text.trim().isNotEmpty).length;
+    if (count == 0) return null;
+    if (count == 1 && _city.text.trim().isNotEmpty) {
+      return _city.text.trim();
+    }
+    return '$count filled';
+  }
+
+  String? _ownershipSummary() {
+    var count = 0;
+    if (_owner.text.trim().isNotEmpty) count++;
+    final share = _parse(_ownership);
+    if (_ownership.text.trim().isNotEmpty && share != 100) count++;
+    if (_regNumber.text.trim().isNotEmpty) count++;
+    if (_regDate != null) count++;
+    if (_coOwners.isNotEmpty) count++;
+    if (count == 0) return null;
+    return '$count filled';
+  }
+
+  String? _legalSummary() {
+    var count = 0;
+    if (_nominee.text.trim().isNotEmpty) count++;
+    if (_nomineeRelation.text.trim().isNotEmpty) count++;
+    if (_heirs.text.trim().isNotEmpty) count++;
+    if (_will.text.trim().isNotEmpty) count++;
+    if (_taxId.text.trim().isNotEmpty) count++;
+    if (_encumbrance.text.trim().isNotEmpty) count++;
+    if (_hasLoan) {
+      count++;
+      if (_loanProvider.text.trim().isNotEmpty) count++;
+      if (_outstanding.text.trim().isNotEmpty) count++;
+    }
+    if (count == 0) return null;
+    return '$count filled';
+  }
+
+  String? _financialSummary() {
+    final fields = [_emi, _rent, _annualTax, _maintenance, _otherExpenses];
+    final count = fields.where((c) => c.text.trim().isNotEmpty).length;
+    if (count == 0) return null;
+    return '$count filled';
+  }
+
+  String? _reminderSummary() {
+    if (_reminderDate != null) return formatModuleDate(_reminderDate!);
+    if (_reminder.text.trim().isNotEmpty) return '1 filled';
+    return null;
+  }
+
+  String? _notesSummary() {
+    final text = _notes.text.trim();
+    if (text.isEmpty) return null;
+    return text.replaceAll(RegExp(r'\s+'), ' ');
+  }
+
   Future<void> _addAttachment() async {
     final attachments = await showPropertyAttachmentsPicker(context);
     if (attachments.isEmpty || !mounted) return;
@@ -322,6 +401,17 @@ class _PropertyFormScreenState extends State<PropertyFormScreen> {
     if (_saving) return;
     final l10n = AppLocalizations.of(context);
     if (!(_formKey.currentState?.validate() ?? false)) {
+      final nameCtx = _nameFieldKey.currentContext;
+      if (nameCtx != null) {
+        unawaited(
+          Scrollable.ensureVisible(
+            nameCtx,
+            duration: const Duration(milliseconds: 250),
+            curve: Curves.easeOut,
+            alignment: 0.2,
+          ),
+        );
+      }
       showModuleToast(context, l10n.t('givePropertyNameFirst'), error: true);
       return;
     }
@@ -548,7 +638,7 @@ class _PropertyFormScreenState extends State<PropertyFormScreen> {
                   child: ListView(
                     padding: const EdgeInsets.fromLTRB(16, AppSpacing.md, 16, 140),
                     children: [
-                // ---- Documents ----
+                // ---- Documents (always open at top) ----
                 FadeSlideIn(
                   child: ModuleSection(
                     title: l10n.t('documents'),
@@ -587,21 +677,24 @@ class _PropertyFormScreenState extends State<PropertyFormScreen> {
                 ),
                 const SizedBox(height: AppSpacing.md),
 
-                // ---- Basics ----
+                // ---- Basics (second, always open) ----
                 FadeSlideIn(
                   delay: const Duration(milliseconds: 40),
                   child: ModuleSection(
                     title: l10n.t('basicInformation'),
                     icon: Icons.home_work_rounded,
                     children: [
-                      ModuleField(
-                        label: l10n.t('propertyName'),
-                        controller: _name,
-                        hint: l10n.t('propertyNameHint'),
-                        textCapitalization: TextCapitalization.words,
-                        validator: (v) => (v ?? '').trim().isEmpty
-                            ? l10n.t('enterPropertyName')
-                            : null,
+                      KeyedSubtree(
+                        key: _nameFieldKey,
+                        child: ModuleField(
+                          label: l10n.t('propertyName'),
+                          controller: _name,
+                          hint: l10n.t('propertyNameHint'),
+                          textCapitalization: TextCapitalization.words,
+                          validator: (v) => (v ?? '').trim().isEmpty
+                              ? l10n.t('enterPropertyName')
+                              : null,
+                        ),
                       ),
                       Row(
                         children: [
@@ -689,13 +782,19 @@ class _PropertyFormScreenState extends State<PropertyFormScreen> {
                 ),
                 const SizedBox(height: AppSpacing.md),
 
-                // ---- Location ----
+                // ---- Location (Optional, collapsed by default) ----
                 FadeSlideIn(
                   delay: const Duration(milliseconds: 80),
-                  child: ModuleSection(
+                  child: _CollapsiblePropertySection(
                     title: l10n.t('location'),
+                    optionalLabel: l10n.t('optional'),
                     icon: Icons.place_rounded,
                     accent: const Color(0xFF4383EA),
+                    expanded: _expandedSections
+                        .contains(_PropertyOptionalSection.location),
+                    summary: _locationSummary(),
+                    onToggle: () =>
+                        _toggleSection(_PropertyOptionalSection.location),
                     children: [
                       ModuleField(
                         label: l10n.t('fullAddress'),
@@ -757,13 +856,19 @@ class _PropertyFormScreenState extends State<PropertyFormScreen> {
                 ),
                 const SizedBox(height: AppSpacing.md),
 
-                // ---- Ownership ----
+                // ---- Ownership (Optional, collapsed by default) ----
                 FadeSlideIn(
                   delay: const Duration(milliseconds: 120),
-                  child: ModuleSection(
+                  child: _CollapsiblePropertySection(
                     title: l10n.t('ownership'),
+                    optionalLabel: l10n.t('optional'),
                     icon: Icons.badge_rounded,
                     accent: const Color(0xFF9B6DE0),
+                    expanded: _expandedSections
+                        .contains(_PropertyOptionalSection.ownership),
+                    summary: _ownershipSummary(),
+                    onToggle: () =>
+                        _toggleSection(_PropertyOptionalSection.ownership),
                     children: [
                       ModuleField(
                         label: l10n.t('ownerName'),
@@ -816,13 +921,19 @@ class _PropertyFormScreenState extends State<PropertyFormScreen> {
                 ),
                 const SizedBox(height: AppSpacing.md),
 
-                // ---- Legal ----
+                // ---- Legal details (Optional, collapsed by default) ----
                 FadeSlideIn(
                   delay: const Duration(milliseconds: 160),
-                  child: ModuleSection(
+                  child: _CollapsiblePropertySection(
                     title: l10n.t('legalDetails'),
+                    optionalLabel: l10n.t('optional'),
                     icon: Icons.gavel_rounded,
                     accent: const Color(0xFFF5704A),
+                    expanded: _expandedSections
+                        .contains(_PropertyOptionalSection.legal),
+                    summary: _legalSummary(),
+                    onToggle: () =>
+                        _toggleSection(_PropertyOptionalSection.legal),
                     children: [
                       Row(
                         children: [
@@ -920,13 +1031,19 @@ class _PropertyFormScreenState extends State<PropertyFormScreen> {
                 ),
                 const SizedBox(height: AppSpacing.md),
 
-                // ---- Financial ----
+                // ---- Financial information (Optional, collapsed by default) ----
                 FadeSlideIn(
                   delay: const Duration(milliseconds: 200),
-                  child: ModuleSection(
+                  child: _CollapsiblePropertySection(
                     title: l10n.t('financialInformation'),
+                    optionalLabel: l10n.t('optional'),
                     icon: Icons.payments_rounded,
                     accent: AppColors.success,
+                    expanded: _expandedSections
+                        .contains(_PropertyOptionalSection.financial),
+                    summary: _financialSummary(),
+                    onToggle: () =>
+                        _toggleSection(_PropertyOptionalSection.financial),
                     children: [
                       Row(
                         children: [
@@ -991,13 +1108,19 @@ class _PropertyFormScreenState extends State<PropertyFormScreen> {
                 ),
                 const SizedBox(height: AppSpacing.md),
 
-                // ---- Reminder (Optional) ----
+                // ---- Reminder (Optional, collapsed by default) ----
                 FadeSlideIn(
-                  delay: const Duration(milliseconds: 270),
-                  child: ModuleSection(
-                    title: '${l10n.t('reminder')} (${l10n.t('optional')})',
+                  delay: const Duration(milliseconds: 240),
+                  child: _CollapsiblePropertySection(
+                    title: l10n.t('reminder'),
+                    optionalLabel: l10n.t('optional'),
                     icon: Icons.alarm_rounded,
                     accent: AppColors.warning,
+                    expanded: _expandedSections
+                        .contains(_PropertyOptionalSection.reminder),
+                    summary: _reminderSummary(),
+                    onToggle: () =>
+                        _toggleSection(_PropertyOptionalSection.reminder),
                     trailing: _reminderDate != null
                         ? GestureDetector(
                             onTap: _clearReminderDate,
@@ -1081,13 +1204,19 @@ class _PropertyFormScreenState extends State<PropertyFormScreen> {
                 ),
                 const SizedBox(height: AppSpacing.md),
 
-                // ---- Notes ----
+                // ---- Notes (Optional, collapsed by default) ----
                 FadeSlideIn(
                   delay: const Duration(milliseconds: 280),
-                  child: ModuleSection(
+                  child: _CollapsiblePropertySection(
                     title: l10n.t('notes'),
+                    optionalLabel: l10n.t('optional'),
                     icon: Icons.sticky_note_2_rounded,
                     accent: const Color(0xFF64748B),
+                    expanded: _expandedSections
+                        .contains(_PropertyOptionalSection.notes),
+                    summary: _notesSummary(),
+                    onToggle: () =>
+                        _toggleSection(_PropertyOptionalSection.notes),
                     children: [
                       ModuleField(
                         label: l10n.t('customNotes'),
@@ -1110,6 +1239,158 @@ class _PropertyFormScreenState extends State<PropertyFormScreen> {
         label: _isEdit ? l10n.t('saveChanges') : l10n.t('addProperty'),
         busy: _saving,
         onSave: _save,
+      ),
+    );
+  }
+}
+
+/// Collapsible optional section card scoped strictly to [PropertyFormScreen]
+/// so shared [ModuleSection] consumers across other wallets remain untouched.
+class _CollapsiblePropertySection extends StatelessWidget {
+  const _CollapsiblePropertySection({
+    required this.title,
+    required this.optionalLabel,
+    required this.icon,
+    required this.expanded,
+    required this.onToggle,
+    required this.children,
+    this.accent,
+    this.summary,
+    this.trailing,
+  });
+
+  final String title;
+  final String optionalLabel;
+  final IconData icon;
+  final bool expanded;
+  final VoidCallback onToggle;
+  final List<Widget> children;
+  final Color? accent;
+  final String? summary;
+  final Widget? trailing;
+
+  @override
+  Widget build(BuildContext context) {
+    final palette = AppPalette.of(context);
+    final color = accent ?? AppColors.primaryGreen;
+    return LiquidGlass(
+      borderRadius: BorderRadius.circular(AppRadius.card),
+      enableBlur: false,
+      blur: 20,
+      frost: palette.isDark ? 1.05 : 0.72,
+      padding: const EdgeInsets.fromLTRB(16, 14, 14, 14),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Expanded(
+                child: GestureDetector(
+                  behavior: HitTestBehavior.opaque,
+                  onTap: onToggle,
+                  child: Row(
+                    children: [
+                      AdaptiveListIcon(
+                        icon: icon,
+                        accent: color,
+                        size: 38,
+                        iconSize: 19,
+                        radius: 12,
+                      ),
+                      const SizedBox(width: AppSpacing.sm),
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Text(
+                              title,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: AppText.title.copyWith(
+                                color: palette.textPrimary,
+                                fontSize: 15.5,
+                              ),
+                            ),
+                            const SizedBox(height: 2),
+                            if (!expanded && summary != null)
+                              Row(
+                                children: [
+                                  Flexible(
+                                    child: Text(
+                                      summary!,
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: AppText.caption.copyWith(
+                                        color: color,
+                                        fontWeight: FontWeight.w600,
+                                        fontSize: 12,
+                                      ),
+                                    ),
+                                  ),
+                                  Text(
+                                    ' · $optionalLabel',
+                                    style: AppText.caption.copyWith(
+                                      color: palette.textFaint,
+                                      fontSize: 11.5,
+                                    ),
+                                  ),
+                                ],
+                              )
+                            else
+                              Text(
+                                optionalLabel,
+                                style: AppText.caption.copyWith(
+                                  color: palette.textFaint,
+                                  fontSize: 11.5,
+                                ),
+                              ),
+                          ],
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+              if (trailing != null) ...[
+                const SizedBox(width: AppSpacing.xs),
+                trailing!,
+              ],
+              const SizedBox(width: 4),
+              GestureDetector(
+                behavior: HitTestBehavior.opaque,
+                onTap: onToggle,
+                child: Padding(
+                  padding: const EdgeInsets.all(4),
+                  child: AnimatedRotation(
+                    turns: expanded ? 0.5 : 0.0,
+                    duration: const Duration(milliseconds: 220),
+                    curve: Curves.easeOut,
+                    child: Icon(
+                      Icons.keyboard_arrow_down_rounded,
+                      size: 22,
+                      color: palette.textSecondary,
+                    ),
+                  ),
+                ),
+              ),
+            ],
+          ),
+          AnimatedSize(
+            duration: const Duration(milliseconds: 220),
+            curve: Curves.easeOut,
+            alignment: Alignment.topCenter,
+            child: expanded && children.isNotEmpty
+                ? Padding(
+                    padding: const EdgeInsets.only(top: AppSpacing.sm),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: children,
+                    ),
+                  )
+                : const SizedBox(width: double.infinity),
+          ),
+        ],
       ),
     );
   }
