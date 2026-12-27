@@ -416,18 +416,9 @@ class _Debug {
   void emit(String rawText) {
     if (!kDebugMode) return;
     developer.log(
-      '── AADHAAR PARSE ──\n'
-      'Raw OCR Text:\n$rawText\n'
-      '-------------------\n'
-      'Candidate Names : $candidateNames\n'
-      'Rejected Names  : $rejectedNames\n'
-      'Candidate DOBs  : $candidateDobs\n'
-      'Rejected Dates  : $rejectedDates\n'
-      'Candidate Gender: $candidateGender\n'
-      '-------------------\n'
-      'FINAL → name=$finalName | dob=$finalDob | gender=$finalGender '
-      '| aadhaar=$number\n'
-      '───────────────────',
+      'AADHAAR PARSE summary: chars=${rawText.length} '
+      'hasName=${finalName != null} hasDob=${finalDob != null} '
+      'hasGender=${finalGender != null} hasNumber=${number != null}',
       name: 'aadhaar',
     );
   }

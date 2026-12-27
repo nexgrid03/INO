@@ -2,7 +2,7 @@ import 'dart:developer' as developer;
 import 'dart:io';
 import 'dart:math' as math;
 
-import 'package:flutter/foundation.dart' show kDebugMode;
+import 'package:flutter/foundation.dart' show kDebugMode, visibleForTesting;
 import 'package:google_mlkit_text_recognition/google_mlkit_text_recognition.dart';
 
 import '../core/perf/perf_tracer.dart';
@@ -74,6 +74,40 @@ class OcrService {
       _cache.remove(_cache.keys.first); // drop the oldest entry
     }
     _cache[key] = value;
+  }
+
+  /// Removes any cached OCR extraction for [path] (matching its `<path>|...`
+  /// cache key even if the underlying temporary file has already been deleted).
+  bool evict(String path) {
+    final normalized = path.trim();
+    if (normalized.isEmpty) return false;
+    final prefix = '$normalized|';
+    final before = _cache.length;
+    _cache.removeWhere((k, _) => k == normalized || k.startsWith(prefix));
+    return _cache.length != before;
+  }
+
+  /// Evicts cached OCR extractions for every path in [paths].
+  int evictPaths(Iterable<String> paths) {
+    var removed = 0;
+    for (final path in paths) {
+      if (evict(path)) removed++;
+    }
+    return removed;
+  }
+
+  @visibleForTesting
+  void putCacheEntryForTest(String path, OcrExtraction value) {
+    final key = _cacheKey(path) ?? '${path.trim()}|test';
+    _cachePut(key, value);
+  }
+
+  @visibleForTesting
+  bool hasCachedPathForTest(String path) {
+    final normalized = path.trim();
+    if (normalized.isEmpty) return false;
+    final prefix = '$normalized|';
+    return _cache.keys.any((k) => k == normalized || k.startsWith(prefix));
   }
 
   /// Minimum recognised characters for the textOnly path to accept the plain
@@ -587,21 +621,18 @@ class OcrService {
       final conf =
           p.avgConfidence >= 0 ? p.avgConfidence.toStringAsFixed(2) : 'n/a';
       developer.log(
-        '── OCR TEXT (${p.label}) '
+        'OCR PASS (${p.label}) '
         '[score=${p.score.toStringAsFixed(1)} conf=$conf '
-        'struct=${p.structure} chars=${p.chars}] ──\n${p.text}',
+        'struct=${p.structure} chars=${p.chars}]',
         name: 'ocr',
       );
-      final wordConf = p.wordConfidences
-          .map((e) => '${e.key}=${e.value?.toStringAsFixed(2) ?? '?'}')
-          .join('  ');
-      developer.log('── WORD CONFIDENCE (${p.label}) ──\n$wordConf',
-          name: 'ocr');
     }
+    final nonEmptyFields =
+        best.fields.values.where((v) => v != null && v.trim().isNotEmpty).length;
     developer.log(
-      'CHOSEN=${best.label}  detected=${best.detection.type.label} '
+      'CHOSEN=${best.label} detected=${best.detection.type.label} '
       'confidence=${best.detection.confidence.toStringAsFixed(2)} '
-      'fields=${best.fields}',
+      'fieldCount=$nonEmptyFields',
       name: 'ocr',
     );
   }

@@ -26,17 +26,22 @@ class OcrField extends StatelessWidget {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        Row(
+        Wrap(
+          spacing: 6,
+          runSpacing: 2,
+          crossAxisAlignment: WrapCrossAlignment.center,
           children: [
-            Text(label,
-                style: AppText.subtitle
-                    .copyWith(color: palette.textPrimary, fontSize: 13)),
-            if (optional) ...[
-              const SizedBox(width: 6),
-              Text(AppLocalizations.of(context).t('optional'),
-                  style:
-                      AppText.label.copyWith(color: palette.textFaint, fontSize: 11)),
-            ],
+            Text(
+              label,
+              style: AppText.subtitle
+                  .copyWith(color: palette.textPrimary, fontSize: 13),
+            ),
+            if (optional)
+              Text(
+                AppLocalizations.of(context).t('optional'),
+                style: AppText.label
+                    .copyWith(color: palette.textFaint, fontSize: 11),
+              ),
           ],
         ),
         const SizedBox(height: 7),
@@ -124,8 +129,8 @@ class OcrSelector extends StatelessWidget {
         child: InkWell(
           onTap: onTap,
           child: Container(
-            height: 50,
-            padding: const EdgeInsets.symmetric(horizontal: 14),
+            constraints: const BoxConstraints(minHeight: 50),
+            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
             decoration: BoxDecoration(
               borderRadius: BorderRadius.circular(AppRadius.chip),
               border: Border.all(color: palette.border),
@@ -137,13 +142,13 @@ class OcrSelector extends StatelessWidget {
                 Expanded(
                   child: Text(
                     hasValue ? value! : placeholder,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
+                    softWrap: true,
                     style: AppText.body.copyWith(
                       color: hasValue ? palette.textPrimary : palette.textFaint,
                     ),
                   ),
                 ),
+                const SizedBox(width: AppSpacing.xs),
                 Icon(trailing, size: 20, color: palette.textFaint),
               ],
             ),
