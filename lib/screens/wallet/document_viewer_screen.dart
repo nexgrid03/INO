@@ -1160,11 +1160,53 @@ class _DocumentViewerScreenState extends State<DocumentViewerScreen> {
 
   // ---- Build ----------------------------------------------------------------
 
+  ButtonStyle _viewerActionStyle(Color enabledColor, Color disabledColor) =>
+      IconButton.styleFrom(
+        foregroundColor: enabledColor,
+        disabledForegroundColor: disabledColor,
+        minimumSize: const Size(48, 48),
+        tapTargetSize: MaterialTapTargetSize.padded,
+      );
+
+  Widget _menuItemRow(
+    IconData icon,
+    String label, {
+    required Color iconColor,
+    required Color textColor,
+  }) {
+    return Row(
+      children: [
+        Icon(icon, size: 19, color: iconColor),
+        const SizedBox(width: 12),
+        Flexible(
+          child: Text(
+            label,
+            style: TextStyle(color: textColor),
+          ),
+        ),
+      ],
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final palette = AppPalette.of(context);
+    final l10n = AppLocalizations.of(context);
+    final materialL10n = MaterialLocalizations.of(context);
     final dark = _isImageView;
     final fg = dark ? Colors.white : palette.textPrimary;
+    final disabledFg = dark
+        ? Colors.white.withValues(alpha: 0.48)
+        : palette.textPrimary.withValues(alpha: 0.42);
+    final barBg = dark ? Colors.black.withValues(alpha: 0.72) : palette.bg;
+    final overlayStyle = dark || palette.isDark
+        ? SystemUiOverlayStyle.light
+        : SystemUiOverlayStyle.dark;
+    final screenWidth = MediaQuery.sizeOf(context).width;
+    final showFavoriteInBar = screenWidth >= 540;
+    final showOfflineInBar = screenWidth >= 540;
+    final showFamilyInBar = screenWidth >= 420;
+    final actionStyle = _viewerActionStyle(fg, disabledFg);
 
     return PopScope(
       canPop: false,
@@ -1175,12 +1217,19 @@ class _DocumentViewerScreenState extends State<DocumentViewerScreen> {
         backgroundColor: dark ? Colors.black : palette.bg,
         extendBodyBehindAppBar: dark,
         appBar: AppBar(
-          backgroundColor:
-              dark ? Colors.black.withValues(alpha: 0.35) : palette.bg,
+          backgroundColor: barBg,
+          surfaceTintColor: Colors.transparent,
           foregroundColor: fg,
+          iconTheme: IconThemeData(color: fg, size: 22),
+          actionsIconTheme: IconThemeData(color: fg, size: 22),
+          systemOverlayStyle: overlayStyle,
           elevation: 0,
+          scrolledUnderElevation: 0,
+          titleSpacing: 0,
           leading: IconButton(
-            icon: const Icon(Icons.arrow_back_rounded),
+            tooltip: materialL10n.backButtonTooltip,
+            style: actionStyle,
+            icon: Icon(Icons.arrow_back_rounded, color: fg),
             onPressed: _popUpdated,
           ),
           title: Text(
@@ -1188,55 +1237,83 @@ class _DocumentViewerScreenState extends State<DocumentViewerScreen> {
             maxLines: 1,
             overflow: TextOverflow.ellipsis,
             style: TextStyle(
-                color: fg, fontWeight: FontWeight.w700, fontSize: 16),
+              color: fg,
+              fontWeight: FontWeight.w700,
+              fontSize: 16,
+            ),
           ),
           actions: [
-            IconButton(
-              tooltip: _record.isFavorite
-                  ? AppLocalizations.of(context).t('unfavorite')
-                  : AppLocalizations.of(context).t('favorite'),
-              icon: Icon(
-                _record.isFavorite
-                    ? Icons.star_rounded
-                    : Icons.star_outline_rounded,
-                color: _record.isFavorite ? AppColors.warning : fg,
+            if (showFavoriteInBar)
+              IconButton(
+                tooltip: _record.isFavorite
+                    ? l10n.t('unfavorite')
+                    : l10n.t('favorite'),
+                style: _viewerActionStyle(
+                  _record.isFavorite ? AppColors.warning : fg,
+                  disabledFg,
+                ),
+                icon: Icon(
+                  _record.isFavorite
+                      ? Icons.star_rounded
+                      : Icons.star_outline_rounded,
+                  color: _record.isFavorite ? AppColors.warning : fg,
+                ),
+                onPressed: _toggleFavorite,
               ),
-              onPressed: _toggleFavorite,
-            ),
-            ListenableBuilder(
-              listenable: OfflineDocumentStore.instance,
-              builder: (context, _) {
-                final saved =
-                    OfflineDocumentStore.instance.isSaved(_record.id);
-                return IconButton(
-                  tooltip: AppLocalizations.of(context)
-                      .t(saved ? 'removeOfflineCopy' : 'saveOffline'),
-                  icon: Icon(
-                    saved
-                        ? Icons.offline_pin_rounded
-                        : Icons.download_for_offline_outlined,
-                    color: saved ? AppColors.primaryGreen : fg,
-                  ),
-                  onPressed: _toggleOffline,
-                );
-              },
+            if (showOfflineInBar)
+              ListenableBuilder(
+                listenable: OfflineDocumentStore.instance,
+                builder: (context, _) {
+                  final saved =
+                      OfflineDocumentStore.instance.isSaved(_record.id);
+                  final disabled = !saved && _busy;
+                  final activeColor = saved ? AppColors.primaryGreen : fg;
+                  return IconButton(
+                    tooltip: l10n.t(saved ? 'removeOfflineCopy' : 'saveOffline'),
+                    style: _viewerActionStyle(activeColor, disabledFg),
+                    icon: Icon(
+                      saved
+                          ? Icons.offline_pin_rounded
+                          : Icons.download_for_offline_outlined,
+                      color: disabled ? disabledFg : activeColor,
+                    ),
+                    onPressed: disabled ? null : _toggleOffline,
+                  );
+                },
+              ),
+            if (showFamilyInBar)
+              IconButton(
+                tooltip: l10n.t('shareToFamilyVault'),
+                style: actionStyle,
+                icon: Icon(Icons.family_restroom_rounded, color: fg),
+                onPressed: _shareToFamilyVault,
+              ),
+            IconButton(
+              tooltip: l10n.t('share'),
+              style: actionStyle,
+              icon: Icon(
+                Icons.ios_share_rounded,
+                color: _busy ? disabledFg : fg,
+              ),
+              onPressed: _busy ? null : _share,
             ),
             IconButton(
-              tooltip: AppLocalizations.of(context).t('shareToFamilyVault'),
-              icon: const Icon(Icons.family_restroom_rounded),
-              onPressed: _shareToFamilyVault,
+              tooltip: l10n.t('download'),
+              style: actionStyle,
+              icon: Icon(
+                Icons.download_rounded,
+                color: _busy ? disabledFg : fg,
+              ),
+              onPressed: _busy ? null : _download,
             ),
-            IconButton(
-              tooltip: AppLocalizations.of(context).t('share'),
-              icon: const Icon(Icons.ios_share_rounded),
-              onPressed: _share,
+            _moreMenu(
+              context,
+              palette: palette,
+              fg: fg,
+              disabledFg: disabledFg,
+              includeFavorite: !showFavoriteInBar,
+              includeFamilyVault: !showFamilyInBar,
             ),
-            IconButton(
-              tooltip: AppLocalizations.of(context).t('download'),
-              icon: const Icon(Icons.download_rounded),
-              onPressed: _download,
-            ),
-            _moreMenu(fg),
           ],
         ),
         body: _body(palette),
@@ -1244,11 +1321,26 @@ class _DocumentViewerScreenState extends State<DocumentViewerScreen> {
     );
   }
 
-  Widget _moreMenu(Color fg) {
+  Widget _moreMenu(
+    BuildContext context, {
+    required AppPalette palette,
+    required Color fg,
+    required Color disabledFg,
+    required bool includeFavorite,
+    required bool includeFamilyVault,
+  }) {
+    final materialL10n = MaterialLocalizations.of(context);
     return PopupMenuButton<String>(
+      tooltip: materialL10n.showMenuTooltip,
+      color: palette.surface,
+      style: _viewerActionStyle(fg, disabledFg),
       icon: Icon(Icons.more_vert_rounded, color: fg),
       onSelected: (value) {
         switch (value) {
+          case 'favorite':
+            _toggleFavorite();
+          case 'familyVault':
+            _shareToFamilyVault();
           case 'offline':
             _toggleOffline();
           case 'sharePdf':
@@ -1269,36 +1361,111 @@ class _DocumentViewerScreenState extends State<DocumentViewerScreen> {
       },
       itemBuilder: (context) {
         final l10n = AppLocalizations.of(context);
+        final menuFg = palette.textPrimary;
+        final menuDisabledFg = palette.textPrimary.withValues(alpha: 0.42);
+        final savedOffline = OfflineDocumentStore.instance.isSaved(_record.id);
+        final offlineDisabled = !savedOffline && _busy;
         return [
+          if (includeFavorite)
+            PopupMenuItem(
+              value: 'favorite',
+              child: _menuItemRow(
+                _record.isFavorite
+                    ? Icons.star_rounded
+                    : Icons.star_outline_rounded,
+                _record.isFavorite ? l10n.t('unfavorite') : l10n.t('favorite'),
+                iconColor: _record.isFavorite ? AppColors.warning : menuFg,
+                textColor: menuFg,
+              ),
+            ),
+          if (includeFamilyVault)
+            PopupMenuItem(
+              value: 'familyVault',
+              child: _menuItemRow(
+                Icons.family_restroom_rounded,
+                l10n.t('shareToFamilyVault'),
+                iconColor: menuFg,
+                textColor: menuFg,
+              ),
+            ),
           PopupMenuItem(
             value: 'offline',
-            child: Text(
-              l10n.t(OfflineDocumentStore.instance.isSaved(_record.id)
-                  ? 'removeOfflineCopy'
-                  : 'saveToAppOffline'),
+            enabled: !offlineDisabled,
+            child: _menuItemRow(
+              savedOffline
+                  ? Icons.offline_pin_rounded
+                  : Icons.download_for_offline_outlined,
+              l10n.t(savedOffline ? 'removeOfflineCopy' : 'saveToAppOffline'),
+              iconColor: offlineDisabled
+                  ? menuDisabledFg
+                  : (savedOffline ? AppColors.primaryGreen : menuFg),
+              textColor: offlineDisabled ? menuDisabledFg : menuFg,
             ),
           ),
           PopupMenuItem(
             value: 'sharePdf',
-            child: Row(
-              children: [
-                Icon(Icons.picture_as_pdf_rounded, size: 18, color: AppColors.primaryGreen),
-                const SizedBox(width: 10),
-                Text(l10n.t('shareAsPdf')),
-              ],
+            enabled: !_busy,
+            child: _menuItemRow(
+              Icons.picture_as_pdf_rounded,
+              l10n.t('shareAsPdf'),
+              iconColor: _busy ? menuDisabledFg : AppColors.primaryGreen,
+              textColor: _busy ? menuDisabledFg : menuFg,
             ),
           ),
-          PopupMenuItem(value: 'rename', child: Text(l10n.t('rename'))),
-          PopupMenuItem(value: 'move', child: Text(l10n.t('move'))),
-          PopupMenuItem(value: 'archive', child: Text(l10n.t('archive'))),
+          PopupMenuItem(
+            value: 'rename',
+            child: _menuItemRow(
+              Icons.drive_file_rename_outline_rounded,
+              l10n.t('rename'),
+              iconColor: menuFg,
+              textColor: menuFg,
+            ),
+          ),
+          PopupMenuItem(
+            value: 'move',
+            child: _menuItemRow(
+              Icons.drive_file_move_rounded,
+              l10n.t('move'),
+              iconColor: menuFg,
+              textColor: menuFg,
+            ),
+          ),
+          PopupMenuItem(
+            value: 'archive',
+            child: _menuItemRow(
+              Icons.archive_outlined,
+              l10n.t('archive'),
+              iconColor: menuFg,
+              textColor: menuFg,
+            ),
+          ),
           if (_protected)
             PopupMenuItem(
-                value: 'unprotect', child: Text(l10n.t('removeProtection'))),
-          PopupMenuItem(value: 'info', child: Text(l10n.t('documentInformation'))),
+              value: 'unprotect',
+              child: _menuItemRow(
+                Icons.lock_open_rounded,
+                l10n.t('removeProtection'),
+                iconColor: menuFg,
+                textColor: menuFg,
+              ),
+            ),
+          PopupMenuItem(
+            value: 'info',
+            child: _menuItemRow(
+              Icons.info_outline_rounded,
+              l10n.t('documentInformation'),
+              iconColor: menuFg,
+              textColor: menuFg,
+            ),
+          ),
           PopupMenuItem(
             value: 'delete',
-            child: Text(l10n.t('delete'),
-                style: const TextStyle(color: AppColors.critical)),
+            child: _menuItemRow(
+              Icons.delete_outline_rounded,
+              l10n.t('delete'),
+              iconColor: AppColors.critical,
+              textColor: AppColors.critical,
+            ),
           ),
         ];
       },
