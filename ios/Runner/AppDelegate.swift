@@ -6,6 +6,7 @@ import Vision
 import CoreImage
 import CoreVideo
 import ImageIO
+import PDFKit
 
 @main
 @objc class AppDelegate: FlutterAppDelegate, FlutterImplicitEngineDelegate {
@@ -34,6 +35,7 @@ import ImageIO
     setUpMediaSaverChannel(engineBridge.pluginRegistry)
     setUpDocumentScannerChannel(engineBridge.pluginRegistry)
     setUpVisionScannerChannel(engineBridge.pluginRegistry)
+    setUpPdfViewerChannel(engineBridge.pluginRegistry)
   }
 
   // MARK: - Payment apps for scanned UPI QRs
@@ -1029,5 +1031,211 @@ private final class InoPixelBufferDownscaler {
     guard CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, pool, &buffer)
       == kCVReturnSuccess else { return nil }
     return buffer
+  }
+}
+
+// MARK: - Native PDF Viewer (iOS PDFKit)
+
+extension AppDelegate {
+  func setUpPdfViewerChannel(_ registry: FlutterPluginRegistry) {
+    guard let messenger = registry.registrar(forPlugin: "InoPdfViewer")?.messenger() else {
+      return
+    }
+    let channel = FlutterMethodChannel(name: "ino/pdf_viewer", binaryMessenger: messenger)
+    channel.setMethodCallHandler { [weak self] call, result in
+      guard call.method == "openPdf" else {
+        result(FlutterMethodNotImplemented)
+        return
+      }
+      guard let args = call.arguments as? [String: Any],
+            let rawPath = args["filePath"] as? String,
+            !rawPath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+        result("file_not_found")
+        return
+      }
+      let title = (args["title"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+      let fileURL = URL(fileURLWithPath: rawPath).resolvingSymlinksInPath()
+      guard FileManager.default.fileExists(atPath: fileURL.path) else {
+        result("file_not_found")
+        return
+      }
+      guard let document = PDFDocument(url: fileURL), document.pageCount > 0 else {
+        result("invalid_pdf")
+        return
+      }
+      DispatchQueue.main.async {
+        guard let presenter = self?.topMostViewControllerForPdf() else {
+          result("error")
+          return
+        }
+        let viewer = InoPdfViewerController(
+          document: document,
+          fileURL: fileURL,
+          documentTitle: (title?.isEmpty == false ? title! : fileURL.deletingPathExtension().lastPathComponent),
+          onDismiss: {
+            result("opened")
+          }
+        )
+        let nav = UINavigationController(rootViewController: viewer)
+        nav.modalPresentationStyle = .fullScreen
+        presenter.present(nav, animated: true)
+      }
+    }
+  }
+
+  private func topMostViewControllerForPdf() -> UIViewController? {
+    var root: UIViewController?
+    if #available(iOS 13.0, *) {
+      root = UIApplication.shared.connectedScenes
+        .compactMap { $0 as? UIWindowScene }
+        .flatMap { $0.windows }
+        .first(where: { $0.isKeyWindow })?
+        .rootViewController
+    }
+    if root == nil {
+      root = self.window?.rootViewController
+    }
+    var top = root
+    while let presented = top?.presentedViewController {
+      top = presented
+    }
+    return top
+  }
+}
+
+private final class InoPdfViewerController: UIViewController {
+  private let pdfDocument: PDFDocument
+  private let fileURL: URL
+  private let documentTitle: String
+  private var onDismiss: (() -> Void)?
+  private var didNotifyDismiss = false
+  private var privacyOverlay: UIView?
+
+  init(
+    document: PDFDocument,
+    fileURL: URL,
+    documentTitle: String,
+    onDismiss: @escaping () -> Void
+  ) {
+    self.pdfDocument = document
+    self.fileURL = fileURL
+    self.documentTitle = documentTitle
+    self.onDismiss = onDismiss
+    super.init(nibName: nil, bundle: nil)
+  }
+
+  @available(*, unavailable)
+  required init?(coder: NSCoder) {
+    fatalError("init(coder:) has not been implemented")
+  }
+
+  override func viewDidLoad() {
+    super.viewDidLoad()
+    title = documentTitle
+    view.backgroundColor = .systemBackground
+
+    navigationItem.leftBarButtonItem = UIBarButtonItem(
+      barButtonSystemItem: .done,
+      target: self,
+      action: #selector(handleDone)
+    )
+    navigationItem.rightBarButtonItem = UIBarButtonItem(
+      barButtonSystemItem: .action,
+      target: self,
+      action: #selector(handleShare)
+    )
+
+    let pdfView = PDFView(frame: view.bounds)
+    pdfView.translatesAutoresizingMaskIntoConstraints = false
+    pdfView.autoScales = true
+    pdfView.displayMode = .singlePageContinuous
+    pdfView.displayDirection = .vertical
+    pdfView.backgroundColor = .secondarySystemBackground
+    pdfView.document = pdfDocument
+
+    view.addSubview(pdfView)
+    NSLayoutConstraint.activate([
+      pdfView.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor),
+      pdfView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+      pdfView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+      pdfView.bottomAnchor.constraint(equalTo: view.bottomAnchor),
+    ])
+
+    // Mirror INO's iOS app-switcher screen-security cover directly on the
+    // presented PDF modal so multitasking snapshots never expose PDF pages.
+    let center = NotificationCenter.default
+    center.addObserver(
+      self,
+      selector: #selector(handleWillResignActive),
+      name: UIApplication.willResignActiveNotification,
+      object: nil
+    )
+    center.addObserver(
+      self,
+      selector: #selector(handleDidBecomeActive),
+      name: UIApplication.didBecomeActiveNotification,
+      object: nil
+    )
+  }
+
+  deinit {
+    NotificationCenter.default.removeObserver(self)
+    notifyDismissIfNeeded()
+  }
+
+  override func viewDidDisappear(_ animated: Bool) {
+    super.viewDidDisappear(animated)
+    if isBeingDismissed || (navigationController?.isBeingDismissed ?? false) {
+      notifyDismissIfNeeded()
+    }
+  }
+
+  private func notifyDismissIfNeeded() {
+    guard !didNotifyDismiss else { return }
+    didNotifyDismiss = true
+    let callback = onDismiss
+    onDismiss = nil
+    callback?()
+  }
+
+  @objc private func handleDone() {
+    dismiss(animated: true) { [weak self] in
+      self?.notifyDismissIfNeeded()
+    }
+  }
+
+  @objc private func handleShare() {
+    let sheet = UIActivityViewController(activityItems: [fileURL], applicationActivities: nil)
+    if let popover = sheet.popoverPresentationController {
+      popover.barButtonItem = navigationItem.rightBarButtonItem
+    }
+    present(sheet, animated: true)
+  }
+
+  @objc private func handleWillResignActive() {
+    guard privacyOverlay == nil else { return }
+    let targetView = navigationController?.view ?? view!
+    let cover = UIView(frame: targetView.bounds)
+    cover.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+    cover.backgroundColor = UIColor(red: 0.04, green: 0.07, blue: 0.12, alpha: 1.0)
+
+    let label = UILabel()
+    label.text = "🔒 INO"
+    label.textColor = .white
+    label.font = .systemFont(ofSize: 26, weight: .heavy)
+    label.translatesAutoresizingMaskIntoConstraints = false
+    cover.addSubview(label)
+    NSLayoutConstraint.activate([
+      label.centerXAnchor.constraint(equalTo: cover.centerXAnchor),
+      label.centerYAnchor.constraint(equalTo: cover.centerYAnchor),
+    ])
+
+    targetView.addSubview(cover)
+    privacyOverlay = cover
+  }
+
+  @objc private func handleDidBecomeActive() {
+    privacyOverlay?.removeFromSuperview()
+    privacyOverlay = nil
   }
 }

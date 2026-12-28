@@ -22,6 +22,7 @@ import '../../services/auth_service.dart';
 import '../../services/document_file_service.dart';
 import '../../services/document_pdf_service.dart';
 import '../../services/document_protection_store.dart';
+import '../../services/ios_pdf_viewer_service.dart';
 import '../../services/offline_document_store.dart';
 import '../../services/screen_security_service.dart';
 import '../../services/secure_clipboard.dart';
@@ -664,7 +665,14 @@ class _DocumentViewerScreenState extends State<DocumentViewerScreen> {
             action: SnackBarAction(
               label: AppLocalizations.of(context).t('open'),
               textColor: Colors.white,
-              onPressed: () => OpenFilex.open(named.path),
+              onPressed: () {
+                if (IosPdfViewerService.isSupportedPlatform &&
+                    _kind == _FileKind.pdf) {
+                  _openPdfOnIos();
+                } else {
+                  OpenFilex.open(named.path);
+                }
+              },
             ),
           ),
         );
@@ -677,6 +685,13 @@ class _DocumentViewerScreenState extends State<DocumentViewerScreen> {
 
   Future<void> _openExternally() async {
     final l10n = AppLocalizations.of(context);
+    // iOS PDFs use the native PDFKit viewer (with clean .pdf cache file,
+    // validation, single re-download on corruption, and app-switcher privacy
+    // cover). Android and all non-PDF files keep the existing OpenFilex path.
+    if (IosPdfViewerService.isSupportedPlatform && _kind == _FileKind.pdf) {
+      await _openPdfOnIos();
+      return;
+    }
     final file = await _localFile();
     if (file == null) {
       if (mounted) _snack(l10n.t('couldNotLoadFile'), error: true);
@@ -685,6 +700,112 @@ class _DocumentViewerScreenState extends State<DocumentViewerScreen> {
     final result = await OpenFilex.open(file.path);
     if (result.type != ResultType.done && mounted) {
       _snack(l10n.t('noAppToOpen'), error: true);
+    }
+  }
+
+  Future<void> _openPdfOnIos() async {
+    final l10n = AppLocalizations.of(context);
+    final remotePath = _storagePath ?? _record.filePath;
+    final canRedownload = remotePath != null &&
+        remotePath.trim().isNotEmpty &&
+        !File(remotePath).existsSync();
+
+    var file = await _localFile();
+    var redownloaded = false;
+
+    Future<File?> redownloadOnce() async {
+      if (redownloaded || !canRedownload) return null;
+      redownloaded = true;
+      try {
+        final fresh = await DocumentFileService.instance.ensureLocal(
+          remotePath,
+          forceRefresh: true,
+        );
+        final size = await fresh.length();
+        if (mounted) {
+          setState(() {
+            _file = fresh;
+            _fileSize = size;
+          });
+        }
+        return fresh;
+      } catch (e) {
+        developer.log('iOS PDF re-download failed: $e', name: 'viewer');
+        return null;
+      }
+    }
+
+    if (file == null || !await DocumentFileService.isValidPdfFile(file)) {
+      if (file != null) {
+        await DocumentFileService.instance.deleteIfCached(file);
+      }
+      file = await redownloadOnce();
+    }
+
+    if (file == null || !await DocumentFileService.isValidPdfFile(file)) {
+      if (file != null) {
+        await DocumentFileService.instance.deleteIfCached(file);
+      }
+      if (mounted) {
+        _snack(
+          'Unable to open PDF. The file is damaged or not a valid PDF.',
+          error: true,
+        );
+      }
+      return;
+    }
+
+    var previewFile = await DocumentFileService.instance.ensureIosPdfPreviewFile(
+      file,
+      displayName: _record.name,
+    );
+    var outcome = await IosPdfViewerService.instance.openPdf(
+      filePath: previewFile.path,
+      title: _record.name,
+    );
+
+    if (outcome == IosPdfOpenResult.invalidPdf &&
+        !redownloaded &&
+        canRedownload) {
+      await DocumentFileService.instance.deleteIfCached(file);
+      await DocumentFileService.instance.deleteIfCached(previewFile);
+      final fresh = await redownloadOnce();
+      if (fresh != null && await DocumentFileService.isValidPdfFile(fresh)) {
+        previewFile = await DocumentFileService.instance.ensureIosPdfPreviewFile(
+          fresh,
+          displayName: _record.name,
+        );
+        outcome = await IosPdfViewerService.instance.openPdf(
+          filePath: previewFile.path,
+          title: _record.name,
+        );
+      }
+    }
+
+    if (!mounted) return;
+    switch (outcome) {
+      case IosPdfOpenResult.opened:
+        return;
+      case IosPdfOpenResult.invalidPdf:
+        await DocumentFileService.instance.deleteIfCached(file);
+        await DocumentFileService.instance.deleteIfCached(previewFile);
+        if (!mounted) return;
+        _snack(
+          'Unable to open PDF. The file is damaged or not a valid PDF.',
+          error: true,
+        );
+      case IosPdfOpenResult.unavailable:
+        final result = await OpenFilex.open(
+          previewFile.path,
+          type: 'application/pdf',
+          uti: 'com.adobe.pdf',
+        );
+        if (result.type != ResultType.done && mounted) {
+          _snack(l10n.t('noAppToOpen'), error: true);
+        }
+      case IosPdfOpenResult.fileNotFound:
+      case IosPdfOpenResult.error:
+        _snack(l10n.t('couldNotLoadFile'), error: true);
     }
   }
 
