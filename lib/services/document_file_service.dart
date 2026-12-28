@@ -4,6 +4,7 @@ import 'dart:isolate';
 import 'dart:math' as math;
 import 'dart:typed_data';
 
+import 'package:flutter/foundation.dart' show kIsWeb, visibleForTesting;
 import 'package:image/image.dart' as img;
 import 'package:path_provider/path_provider.dart';
 
@@ -17,9 +18,38 @@ class DocumentFileService {
   DocumentFileService._();
   static final DocumentFileService instance = DocumentFileService._();
 
+  /// Test-only platform override so unit tests on Windows/Linux can exercise
+  /// iOS-only PDF caching paths without changing production Android behaviour.
+  @visibleForTesting
+  static bool? debugIsIosOverride;
+
+  /// Test-only cache directory override.
+  @visibleForTesting
+  Future<Directory> Function()? cacheDirOverride;
+
+  /// Test-only download override matching [DocumentRepository.downloadToFile].
+  @visibleForTesting
+  Future<void> Function(String objectPath, File dest)? downloadToFileOverride;
+
+  @visibleForTesting
+  void resetForTest() {
+    debugIsIosOverride = null;
+    cacheDirOverride = null;
+    downloadToFileOverride = null;
+    _dir = null;
+  }
+
+  static bool get _isIos => debugIsIosOverride ?? (!kIsWeb && Platform.isIOS);
+
   Directory? _dir;
 
   Future<Directory> _cacheDir() async {
+    final override = cacheDirOverride;
+    if (override != null) {
+      final dir = await override();
+      if (!await dir.exists()) await dir.create(recursive: true);
+      return dir;
+    }
     final existing = _dir;
     if (existing != null) return existing;
     final tmp = await getTemporaryDirectory();
@@ -32,25 +62,154 @@ class DocumentFileService {
   static String extensionOf(String objectPath) =>
       objectPath.contains('.') ? objectPath.split('.').last.toLowerCase() : 'bin';
 
-  String _cacheKey(String objectPath) {
+  /// Returns true when [file] exists, is non-empty, and contains the PDF magic
+  /// header (`%PDF-`) within the first 1024 bytes (per PDF 1.7 §7.5.2).
+  static Future<bool> isValidPdfFile(File file) async {
+    try {
+      if (!await file.exists()) return false;
+      final length = await file.length();
+      if (length < 5) return false;
+      final header = <int>[];
+      await for (final chunk in file.openRead(0, math.min(length, 1024))) {
+        header.addAll(chunk);
+        if (header.length >= 1024) break;
+      }
+      if (header.length < 5) return false;
+      for (var i = 0; i <= header.length - 5; i++) {
+        if (header[i] == 0x25 && // %
+            header[i + 1] == 0x50 && // P
+            header[i + 2] == 0x44 && // D
+            header[i + 3] == 0x46 && // F
+            header[i + 4] == 0x2D) { // -
+          return true;
+        }
+      }
+      return false;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  String _legacyCacheKey(String objectPath) {
     final key = objectPath.replaceAll(RegExp(r'[^a-zA-Z0-9]'), '_');
     return '$key.${extensionOf(objectPath)}';
+  }
+
+  String _cacheKey(String objectPath) {
+    final ext = extensionOf(objectPath);
+    // On iOS, strip the trailing `.pdf` before sanitizing so cached PDFs end
+    // cleanly in `.pdf` rather than `_pdf.pdf` (which iOS QuickLook displays
+    // as `..._pdf`). Android and non-PDF paths remain untouched.
+    if (_isIos && ext == 'pdf') {
+      final dot = objectPath.lastIndexOf('.');
+      final stem = dot > 0 ? objectPath.substring(0, dot) : objectPath;
+      final safeStem = stem.replaceAll(RegExp(r'[^a-zA-Z0-9]'), '_');
+      return '$safeStem.pdf';
+    }
+    return _legacyCacheKey(objectPath);
+  }
+
+  @visibleForTesting
+  String cacheFileNameFor(String objectPath) => _cacheKey(objectPath);
+
+  /// Best-effort removal of stale legacy iOS PDF cache files (`*_pdf.pdf` or
+  /// `*_pdf`) so bad cached copies are never reused or left behind.
+  Future<void> _purgeLegacyIosPdfCopies(Directory dir, String objectPath) async {
+    final legacyWithExt = _legacyCacheKey(objectPath);
+    final legacyNoExt = objectPath.replaceAll(RegExp(r'[^a-zA-Z0-9]'), '_');
+    final current = _cacheKey(objectPath);
+    for (final name in {legacyWithExt, legacyNoExt}) {
+      if (name == current) continue;
+      try {
+        final stale = File('${dir.path}/$name');
+        if (await stale.exists()) {
+          await stale.delete();
+        }
+      } catch (_) {}
+    }
   }
 
   /// Returns a local [File] for [objectPath], downloading + caching if needed.
   /// Throws if the object no longer exists / the download fails (the viewer
   /// turns that into a friendly error).
-  Future<File> ensureLocal(String objectPath) async {
+  ///
+  /// On iOS for PDFs: uses a clean `.pdf` filename (never `_pdf.pdf`), purges
+  /// stale legacy copies, and validates the `%PDF-` header before reusing a
+  /// cached copy. When [forceRefresh] is true, deletes any existing cached file
+  /// and downloads a fresh copy.
+  Future<File> ensureLocal(
+    String objectPath, {
+    bool forceRefresh = false,
+  }) async {
     final dir = await _cacheDir();
+    final isIosPdf = _isIos && extensionOf(objectPath) == 'pdf';
+    if (isIosPdf) {
+      await _purgeLegacyIosPdfCopies(dir, objectPath);
+    }
     final file = File('${dir.path}/${_cacheKey(objectPath)}');
-    if (await file.exists() && await file.length() > 0) return file;
+    if (forceRefresh) {
+      try {
+        if (await file.exists()) await file.delete();
+      } catch (_) {}
+    } else if (await file.exists() && await file.length() > 0) {
+      if (!isIosPdf || await isValidPdfFile(file)) {
+        return file;
+      }
+      // Cached iOS PDF copy is corrupt/non-PDF: delete it and re-download.
+      try {
+        await file.delete();
+      } catch (_) {}
+    }
     // Streamed straight to disk in chunks. The destination is a file, so there
     // is no reason to materialise a 50 MB PDF as a Uint8List first - that peak
     // is what turns "open a few big documents" into an OOM under stress.
     // downloadToFile also deletes a half-written file when a transfer fails, so
     // the `length > 0` check above can never hand back a truncated cache entry.
-    await DocumentRepository.instance.downloadToFile(objectPath, file);
+    final downloader =
+        downloadToFileOverride ?? DocumentRepository.instance.downloadToFile;
+    await downloader(objectPath, file);
     return file;
+  }
+
+  /// Ensures a clean `.pdf`-suffixed copy inside the temporary/cache
+  /// `ino_documents` directory (never `Documents`, so iCloud never backs it up
+  /// and [clearCache] on sign-out removes it). Used on iOS before presenting
+  /// a PDF so the viewer and share sheet always see a valid `.pdf` filename.
+  Future<File> ensureIosPdfPreviewFile(
+    File source, {
+    required String displayName,
+  }) async {
+    final dir = await _cacheDir();
+    var safe = displayName.replaceAll(RegExp(r'[^a-zA-Z0-9 ._-]'), '').trim();
+    if (safe.toLowerCase().endsWith('.pdf')) {
+      safe = safe.substring(0, safe.length - 4).trim();
+    }
+    if (safe.toLowerCase().endsWith('_pdf')) {
+      safe = safe.substring(0, safe.length - 4).trim();
+    }
+    final base = safe.isEmpty ? 'document' : safe;
+    final target = File('${dir.path}/$base.pdf');
+    if (source.path != target.path) {
+      await source.copy(target.path);
+    }
+    return target;
+  }
+
+  /// Deletes [file] only if it resides inside this service's temporary cache
+  /// directory. Safe to call after detecting a corrupt cached PDF.
+  Future<void> deleteIfCached(File file) async {
+    try {
+      final dir = await _cacheDir();
+      final cachePrefix = dir.path.endsWith(Platform.pathSeparator)
+          ? dir.path
+          : '${dir.path}${Platform.pathSeparator}';
+      final normalizedFile = file.path.replaceAll('/', Platform.pathSeparator);
+      final normalizedPrefix =
+          cachePrefix.replaceAll('/', Platform.pathSeparator);
+      if (normalizedFile.startsWith(normalizedPrefix) && await file.exists()) {
+        await file.delete();
+      }
+    } catch (_) {}
   }
 
   /// Max file size (1.8 MB) for an already-upright, dimension-capped JPEG to
