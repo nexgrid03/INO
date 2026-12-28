@@ -494,6 +494,7 @@ class DocumentRepository {
     DateTime? expiresAt,
     String? filePath,
     String? doctorName,
+    Map<String, dynamic>? extraColumns,
   }) async {
     final userId = _uid;
     if (userId == null) {
@@ -513,6 +514,18 @@ class DocumentRepository {
       'file_path': filePath,
       'consent': true,
     };
+    if (extraColumns != null && extraColumns.isNotEmpty) {
+      for (final entry in extraColumns.entries) {
+        if (entry.key == 'auth_user_id' ||
+            entry.key == 'id' ||
+            entry.key == 'consent') {
+          continue;
+        }
+        if (entry.value != null) {
+          insertData[entry.key] = entry.value;
+        }
+      }
+    }
     if (targetTable == 'w_health_wallet') {
       insertData['doctor_name'] = doctorName;
     }

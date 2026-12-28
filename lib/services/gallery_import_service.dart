@@ -42,20 +42,54 @@ class GalleryImportService {
   /// Same bounds as [pickImage]: a document is a handful of pages, and a
   /// selection of full-resolution gallery photos decoded at source size is what
   /// OOMs a mid-range phone before the pages are ever assembled.
-  Future<List<String>> pickImages() async {
+  ///
+  /// When [limit] is provided (`>= 2`), the OS multi-picker caps selection
+  /// count natively where supported (Android Photo Picker / iOS PHPicker).
+  Future<List<String>> pickImages({
+    int? limit,
+    int imageQuality = 85,
+  }) async {
     final sw = Stopwatch()..start();
     try {
+      final safeLimit = (limit != null && limit >= 2) ? limit : null;
       final List<XFile> files = await _picker.pickMultiImage(
-        imageQuality: 85,
+        imageQuality: imageQuality,
         maxWidth: 2000,
         maxHeight: 2000,
+        limit: safeLimit,
       );
       sw.stop();
       developer.log(
         '[perf.upload] stage=file_selection source=gallery_multi count=${files.length} ms=${sw.elapsedMilliseconds}',
         name: 'perf.upload',
       );
-      return [for (final f in files) f.path];
+      return [
+        for (final f in files)
+          if (f.path.trim().isNotEmpty) f.path,
+      ];
+    } on Object catch (_) {
+      return const [];
+    }
+  }
+
+  /// Recovers pending gallery images on Android if the OS destroyed the Flutter
+  /// activity while the system photo picker was open. Safe no-op on iOS.
+  Future<List<String>> retrieveLostImages() async {
+    try {
+      final response = await _picker.retrieveLostData();
+      if (response.isEmpty) return const [];
+      final files = response.files;
+      if (files != null && files.isNotEmpty) {
+        return [
+          for (final f in files)
+            if (f.path.trim().isNotEmpty) f.path,
+        ];
+      }
+      final single = response.file;
+      if (single != null && single.path.trim().isNotEmpty) {
+        return [single.path];
+      }
+      return const [];
     } on Object catch (_) {
       return const [];
     }

@@ -13,9 +13,9 @@ import '../../models/wallet_detail_models.dart';
 import '../../repositories/document_repository.dart';
 import '../../services/app_settings.dart';
 import '../../services/document_protection_store.dart';
+import '../../services/property_attachment_uploader.dart';
 import '../../services/property_store.dart';
 import '../../services/vault_guard.dart';
-import '../../services/wallet_media_sync.dart';
 import '../../theme/app_dimens.dart';
 import '../../theme/app_theme.dart';
 import '../../utils/indian_number_format.dart';
@@ -80,21 +80,126 @@ class _PropertyDetailScreenState extends State<PropertyDetailScreen> {
   }
 
   Future<void> _addAttachment(Property p) async {
-    final attachment = await showPropertyAttachmentPicker(context);
-    if (attachment == null || !mounted) return;
+    final picked = await showPropertyAttachmentsPicker(context);
+    if (picked.isEmpty || !mounted) return;
 
-    // Upload before storing. The picker hands back a device path; persisting
-    // that alone is how attachments used to survive the sync and vanish on the
-    // next device - see [WalletMediaSync].
-    final remote = await WalletMediaSync.instance.ensureUploaded(attachment.path);
-    final stored =
-        remote == attachment.path ? attachment : attachment.copyWith(path: remote);
+    var pending = picked;
+    var totalAttached = 0;
 
-    final updated = p.copyWith(attachments: [...p.attachments, stored]);
-    await _store.update(updated);
+    while (pending.isNotEmpty) {
+      if (!mounted) return;
+      final progress = ValueNotifier<String>(
+        pending.length == 1
+            ? 'Uploading document...'
+            : 'Uploading 1 of ${pending.length}...',
+      );
 
-    if (mounted) {
-      showModuleToast(context, 'Document attached successfully');
+      showDialog<void>(
+        context: context,
+        barrierDismissible: false,
+        builder: (_) => PopScope(
+          canPop: false,
+          child: AlertDialog(
+            content: Row(
+              children: [
+                const SizedBox(
+                  width: 22,
+                  height: 22,
+                  child: CircularProgressIndicator(strokeWidth: 2.4),
+                ),
+                const SizedBox(width: 14),
+                Expanded(
+                  child: ValueListenableBuilder<String>(
+                    valueListenable: progress,
+                    builder: (_, label, _) => Text(label),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      );
+
+      PropertyAttachmentUploadResult result;
+      try {
+        result = await uploadPropertyAttachments(
+          pending,
+          onProgress: (done, total) {
+            if (done < total) {
+              progress.value = 'Uploading ${done + 1} of $total...';
+            }
+          },
+        );
+      } finally {
+        progress.dispose();
+        if (mounted && Navigator.of(context, rootNavigator: true).canPop()) {
+          Navigator.of(context, rootNavigator: true).pop();
+        }
+      }
+
+      if (!mounted) return;
+
+      // Persist all succeeded uploads immediately so retries never duplicate them.
+      if (result.succeeded.isNotEmpty) {
+        final latest = _store.byId(p.id) ?? p;
+        final existingIds = {for (final a in latest.attachments) a.id};
+        final toAdd = [
+          for (final a in result.succeeded)
+            if (!existingIds.contains(a.id)) a,
+        ];
+        if (toAdd.isNotEmpty) {
+          final updated =
+              latest.copyWith(attachments: [...latest.attachments, ...toAdd]);
+          await _store.update(updated);
+          totalAttached += toAdd.length;
+        }
+      }
+
+      if (!mounted) return;
+
+      if (!result.hasFailures) {
+        showModuleToast(
+          context,
+          totalAttached == 1
+              ? 'Document attached successfully'
+              : '$totalAttached documents attached successfully',
+        );
+        return;
+      }
+
+      // Partial or full failure: never report silent success; allow retrying
+      // ONLY the failed documents without duplicating already-attached ones.
+      final retry = await showDialog<bool>(
+        context: context,
+        barrierDismissible: false,
+        builder: (ctx) => AlertDialog(
+          title: const Text('Some documents failed to upload'),
+          content: Text(
+            totalAttached > 0
+                ? '$totalAttached attached, ${result.failed.length} failed to upload. '
+                    'Retry the failed documents without duplicating uploaded ones?'
+                : '${result.failed.length} document${result.failed.length == 1 ? '' : 's'} '
+                    'failed to upload. Check your connection and try again.',
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.of(ctx).pop(false),
+              child: const Text('Close'),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.of(ctx).pop(true),
+              child: const Text('Retry failed'),
+            ),
+          ],
+        ),
+      );
+
+      if (retry != true) {
+        // User gave up on remaining failed items: clean up their temp crop files.
+        cleanupTempCropFiles(result.failed.map((a) => a.path));
+        return;
+      }
+      pending = result.failed;
     }
   }
 

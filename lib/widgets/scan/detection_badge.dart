@@ -40,69 +40,93 @@ class DetectionBadge extends StatelessWidget {
         borderRadius: BorderRadius.circular(AppRadius.card),
         border: Border.all(color: AppColors.primaryGreen.withValues(alpha: 0.22)),
       ),
-      child: Row(
-        children: [
-          Container(
-            width: AppSizes.iconContainerSm,
-            height: AppSizes.iconContainerSm,
-            decoration: BoxDecoration(
-              gradient: AppColors.brandGradient,
-              borderRadius: BorderRadius.circular(AppRadius.chip),
-              boxShadow: [
-                BoxShadow(
-                  color: AppColors.primaryGreen.withValues(alpha: 0.30),
-                  blurRadius: 12,
-                  offset: const Offset(0, 5),
-                ),
-              ],
-            ),
-            child: const Icon(Icons.auto_awesome_rounded,
-                color: Colors.white, size: 22),
-          ),
-          const SizedBox(width: AppSpacing.sm),
-          Expanded(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Row(
+      child: LayoutBuilder(
+        builder: (context, constraints) {
+          final textScale = MediaQuery.textScalerOf(context).scale(14) / 14.0;
+          final stackChip = constraints.maxWidth < 330.0 * textScale;
+          final details = Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text.rich(
+                TextSpan(
                   children: [
-                    Text('${l10n.t('detectedAs')} ',
-                        style: AppText.caption
-                            .copyWith(color: palette.textSecondary)),
-                    Flexible(
-                      child: Text(
-                        detectedType,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: AppText.subtitle.copyWith(
-                            color: palette.textPrimary, fontSize: 13.5),
+                    TextSpan(
+                      text: '${l10n.t('detectedAs')} ',
+                      style: AppText.caption
+                          .copyWith(color: palette.textSecondary),
+                    ),
+                    TextSpan(
+                      text: detectedType,
+                      style: AppText.subtitle.copyWith(
+                        color: palette.textPrimary,
+                        fontSize: 13.5,
                       ),
                     ),
                   ],
                 ),
-                const SizedBox(height: 2),
-                Row(
-                  children: [
-                    Icon(Icons.account_balance_wallet_rounded,
-                        size: 13, color: palette.textFaint),
-                    const SizedBox(width: 4),
-                    Flexible(
-                      child: Text(
-                        localizedWalletName(l10n, suggestedWallet),
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style:
-                            AppText.caption.copyWith(color: palette.textSecondary),
-                      ),
+              ),
+              const SizedBox(height: 2),
+              Row(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Padding(
+                    padding: const EdgeInsets.only(top: 2),
+                    child: Icon(
+                      Icons.account_balance_wallet_rounded,
+                      size: 13,
+                      color: palette.textFaint,
+                    ),
+                  ),
+                  const SizedBox(width: 4),
+                  Expanded(
+                    child: Text(
+                      localizedWalletName(l10n, suggestedWallet),
+                      style: AppText.caption
+                          .copyWith(color: palette.textSecondary),
+                    ),
+                  ),
+                ],
+              ),
+              if (stackChip) ...[
+                const SizedBox(height: AppSpacing.xs),
+                _ConfidenceChip(confidence: confidence),
+              ],
+            ],
+          );
+
+          return Row(
+            crossAxisAlignment:
+                stackChip ? CrossAxisAlignment.start : CrossAxisAlignment.center,
+            children: [
+              Container(
+                width: AppSizes.iconContainerSm,
+                height: AppSizes.iconContainerSm,
+                decoration: BoxDecoration(
+                  gradient: AppColors.brandGradient,
+                  borderRadius: BorderRadius.circular(AppRadius.chip),
+                  boxShadow: [
+                    BoxShadow(
+                      color: AppColors.primaryGreen.withValues(alpha: 0.30),
+                      blurRadius: 12,
+                      offset: const Offset(0, 5),
                     ),
                   ],
                 ),
+                child: const Icon(
+                  Icons.auto_awesome_rounded,
+                  color: Colors.white,
+                  size: 22,
+                ),
+              ),
+              const SizedBox(width: AppSpacing.sm),
+              Expanded(child: details),
+              if (!stackChip) ...[
+                const SizedBox(width: AppSpacing.xs),
+                _ConfidenceChip(confidence: confidence),
               ],
-            ),
-          ),
-          const SizedBox(width: AppSpacing.xs),
-          _ConfidenceChip(confidence: confidence),
-        ],
+            ],
+          );
+        },
       ),
     );
   }
@@ -133,9 +157,11 @@ class _ConfidenceChip extends StatelessWidget {
             decoration: BoxDecoration(color: color, shape: BoxShape.circle),
           ),
           const SizedBox(width: 5),
-          Text(
-            confidence.localizedLabel(l10n),
-            style: AppText.label.copyWith(color: color, fontSize: 11),
+          Flexible(
+            child: Text(
+              confidence.localizedLabel(l10n),
+              style: AppText.label.copyWith(color: color, fontSize: 11),
+            ),
           ),
         ],
       ),

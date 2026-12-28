@@ -1,18 +1,18 @@
 import 'dart:async';
 
+import 'package:flutter/foundation.dart'
+    show TargetPlatform, defaultTargetPlatform, kIsWeb;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
-import '../../core/perf/image_decode.dart';
 import '../../data/reminder_store.dart';
 import '../../l10n/app_localizations.dart';
 import '../../models/area_unit.dart';
 import '../../models/currency.dart';
 import '../../models/property_models.dart';
 import '../../models/reminder_models.dart';
-import '../scan/document_crop_editor.dart';
 import '../../services/app_settings.dart';
-import '../../services/gallery_import_service.dart';
+import '../../services/property_attachment_uploader.dart';
 import '../../services/property_store.dart';
 import '../../services/reminder_scheduler.dart';
 import '../../services/wallet_media_sync.dart';
@@ -20,11 +20,10 @@ import '../../theme/app_dimens.dart';
 import '../../theme/app_theme.dart';
 import '../../widgets/common/ino_background.dart';
 import '../../widgets/common/ino_time_picker.dart';
+import '../../widgets/common/liquid_glass.dart';
 import '../../widgets/common/save_consent_sheet.dart';
-import '../../widgets/common/wallet_media_image.dart';
 import '../../widgets/dashboard/fade_slide_in.dart';
 import '../../widgets/divine_glass/divine_glass.dart';
-import '../../widgets/pressable_scale.dart';
 import '../../widgets/property/property_document_picker.dart';
 import '../../widgets/wallet_modules/module_kit.dart';
 
@@ -44,9 +43,20 @@ class PropertyFormScreen extends StatefulWidget {
   State<PropertyFormScreen> createState() => _PropertyFormScreenState();
 }
 
+enum _PropertyOptionalSection {
+  location,
+  ownership,
+  legal,
+  financial,
+  reminder,
+  notes,
+}
+
 class _PropertyFormScreenState extends State<PropertyFormScreen> {
   final _formKey = GlobalKey<FormState>();
+  final _nameFieldKey = GlobalKey();
   final _store = PropertyStore.instance;
+  final Set<_PropertyOptionalSection> _expandedSections = {};
 
   // Basics
   final _name = TextEditingController();
@@ -193,14 +203,6 @@ class _PropertyFormScreenState extends State<PropertyFormScreen> {
 
   // ---- Actions -------------------------------------------------------------
 
-  Future<void> _pickImage() async {
-    final path = await GalleryImportService.instance.pickImage();
-    if (path == null || !mounted) return;
-    final cropped = await DocumentCropEditor.openOrKeep(context, path);
-    if (!mounted) return;
-    setState(() => _imagePath = cropped);
-  }
-
   Future<void> _pickType() async {
     final l10n = AppLocalizations.of(context);
     final i = await showModulePicker(
@@ -320,11 +322,78 @@ class _PropertyFormScreenState extends State<PropertyFormScreen> {
     setState(() => _coOwners = [..._coOwners, result]);
   }
 
-  Future<void> _addAttachment() async {
-    final attachment = await showPropertyAttachmentPicker(context);
-    if (attachment == null || !mounted) return;
+  void _toggleSection(_PropertyOptionalSection section) {
+    HapticFeedback.selectionClick();
     setState(() {
-      _attachments = [..._attachments, attachment];
+      if (!_expandedSections.remove(section)) {
+        _expandedSections.add(section);
+      }
+    });
+  }
+
+  String? _locationSummary() {
+    final fields = [_address, _city, _state, _country, _pin, _maps];
+    final count = fields.where((c) => c.text.trim().isNotEmpty).length;
+    if (count == 0) return null;
+    if (count == 1 && _city.text.trim().isNotEmpty) {
+      return _city.text.trim();
+    }
+    return '$count filled';
+  }
+
+  String? _ownershipSummary() {
+    var count = 0;
+    if (_owner.text.trim().isNotEmpty) count++;
+    final share = _parse(_ownership);
+    if (_ownership.text.trim().isNotEmpty && share != 100) count++;
+    if (_regNumber.text.trim().isNotEmpty) count++;
+    if (_regDate != null) count++;
+    if (_coOwners.isNotEmpty) count++;
+    if (count == 0) return null;
+    return '$count filled';
+  }
+
+  String? _legalSummary() {
+    var count = 0;
+    if (_nominee.text.trim().isNotEmpty) count++;
+    if (_nomineeRelation.text.trim().isNotEmpty) count++;
+    if (_heirs.text.trim().isNotEmpty) count++;
+    if (_will.text.trim().isNotEmpty) count++;
+    if (_taxId.text.trim().isNotEmpty) count++;
+    if (_encumbrance.text.trim().isNotEmpty) count++;
+    if (_hasLoan) {
+      count++;
+      if (_loanProvider.text.trim().isNotEmpty) count++;
+      if (_outstanding.text.trim().isNotEmpty) count++;
+    }
+    if (count == 0) return null;
+    return '$count filled';
+  }
+
+  String? _financialSummary() {
+    final fields = [_emi, _rent, _annualTax, _maintenance, _otherExpenses];
+    final count = fields.where((c) => c.text.trim().isNotEmpty).length;
+    if (count == 0) return null;
+    return '$count filled';
+  }
+
+  String? _reminderSummary() {
+    if (_reminderDate != null) return formatModuleDate(_reminderDate!);
+    if (_reminder.text.trim().isNotEmpty) return '1 filled';
+    return null;
+  }
+
+  String? _notesSummary() {
+    final text = _notes.text.trim();
+    if (text.isEmpty) return null;
+    return text.replaceAll(RegExp(r'\s+'), ' ');
+  }
+
+  Future<void> _addAttachment() async {
+    final attachments = await showPropertyAttachmentsPicker(context);
+    if (attachments.isEmpty || !mounted) return;
+    setState(() {
+      _attachments = [..._attachments, ...attachments];
     });
   }
 
@@ -332,6 +401,17 @@ class _PropertyFormScreenState extends State<PropertyFormScreen> {
     if (_saving) return;
     final l10n = AppLocalizations.of(context);
     if (!(_formKey.currentState?.validate() ?? false)) {
+      final nameCtx = _nameFieldKey.currentContext;
+      if (nameCtx != null) {
+        unawaited(
+          Scrollable.ensureVisible(
+            nameCtx,
+            duration: const Duration(milliseconds: 250),
+            curve: Curves.easeOut,
+            alignment: 0.2,
+          ),
+        );
+      }
       showModuleToast(context, l10n.t('givePropertyNameFirst'), error: true);
       return;
     }
@@ -367,14 +447,49 @@ class _PropertyFormScreenState extends State<PropertyFormScreen> {
     // cache directory. Without this the row synced fine and the pictures did
     // not exist anywhere but here — see [WalletMediaSync].
     final imagePath = await WalletMediaSync.instance.ensureUploaded(_imagePath);
-    final uploadedAttachments = <PropertyAttachment>[];
-    for (final a in _attachments) {
-      final remote = await WalletMediaSync.instance.ensureUploaded(a.path);
-      uploadedAttachments.add(remote == a.path ? a : a.copyWith(path: remote));
+    var uploadResult = await uploadPropertyAttachments(_attachments);
+    if (mounted) {
+      setState(() {
+        if (imagePath != _imagePath) _imagePath = imagePath;
+        _attachments = uploadResult.allAttachments;
+      });
     }
-    if (mounted && imagePath != _imagePath) {
-      setState(() => _imagePath = imagePath);
+
+    // Never silently ignore partial upload failures: offer retrying ONLY the
+    // failed documents (already-uploaded items are remote and will not duplicate).
+    while (uploadResult.hasFailures) {
+      if (!mounted) return;
+      final retry = await showDialog<bool>(
+        context: context,
+        barrierDismissible: false,
+        builder: (ctx) => AlertDialog(
+          title: const Text('Some documents failed to upload'),
+          content: Text(
+            '${uploadResult.succeeded.length} uploaded, '
+            '${uploadResult.failed.length} failed. '
+            'Retry failed documents without duplicating uploaded ones, '
+            'or save locally for now.',
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.of(ctx).pop(false),
+              child: const Text('Save locally'),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.of(ctx).pop(true),
+              child: const Text('Retry failed'),
+            ),
+          ],
+        ),
+      );
+      if (retry != true || !mounted) break;
+      uploadResult = await uploadPropertyAttachments(_attachments);
+      if (mounted) {
+        setState(() => _attachments = uploadResult.allAttachments);
+      }
     }
+    if (!mounted) return;
+    final uploadedAttachments = uploadResult.allAttachments;
 
     final property = Property(
       id: widget.existing?.id ?? _store.newId('prop'),
@@ -497,6 +612,8 @@ class _PropertyFormScreenState extends State<PropertyFormScreen> {
     final l10n = AppLocalizations.of(context);
     final glass = divineGlassEnabled(context);
     final symbol = _currency.symbol;
+    final basicPriceSymbol =
+        (!kIsWeb && defaultTargetPlatform == TargetPlatform.iOS) ? '₹' : symbol;
     return Scaffold(
       backgroundColor: palette.bg,
       body: InoBackground(
@@ -521,32 +638,63 @@ class _PropertyFormScreenState extends State<PropertyFormScreen> {
                   child: ListView(
                     padding: const EdgeInsets.fromLTRB(16, AppSpacing.md, 16, 140),
                     children: [
-                // ---- Photo ----
+                // ---- Documents (always open at top) ----
                 FadeSlideIn(
-                  child: _PhotoPicker(
-                    imagePath: _imagePath,
-                    type: _type,
-                    onPick: _pickImage,
-                    onClear: () => setState(() => _imagePath = null),
+                  child: ModuleSection(
+                    title: l10n.t('documents'),
+                    icon: Icons.folder_copy_rounded,
+                    accent: const Color(0xFF0891B2),
+                    subtitle: l10n.t('propertyDocumentsSubtitle'),
+                    trailing: ModuleIconButton(
+                      icon: Icons.add_rounded,
+                      size: 34,
+                      tooltip: l10n.t('attach'),
+                      onTap: _addAttachment,
+                    ),
+                    children: [
+                      if (_attachments.isEmpty)
+                        Padding(
+                          padding: const EdgeInsets.symmetric(vertical: 6),
+                          child: Text(
+                            l10n.t('nothingAttachedYet'),
+                            style: AppText.caption
+                                .copyWith(color: palette.textFaint),
+                          ),
+                        )
+                      else
+                        for (var i = 0; i < _attachments.length; i++)
+                          _AttachmentRow(
+                            attachment: _attachments[i],
+                            onRemove: () {
+                              cleanupTempCropFile(_attachments[i].path);
+                              setState(() {
+                                _attachments = [..._attachments]..removeAt(i);
+                              });
+                            },
+                          ),
+                    ],
                   ),
                 ),
                 const SizedBox(height: AppSpacing.md),
 
-                // ---- Basics ----
+                // ---- Basics (second, always open) ----
                 FadeSlideIn(
                   delay: const Duration(milliseconds: 40),
                   child: ModuleSection(
                     title: l10n.t('basicInformation'),
                     icon: Icons.home_work_rounded,
                     children: [
-                      ModuleField(
-                        label: l10n.t('propertyName'),
-                        controller: _name,
-                        hint: l10n.t('propertyNameHint'),
-                        textCapitalization: TextCapitalization.words,
-                        validator: (v) => (v ?? '').trim().isEmpty
-                            ? l10n.t('enterPropertyName')
-                            : null,
+                      KeyedSubtree(
+                        key: _nameFieldKey,
+                        child: ModuleField(
+                          label: l10n.t('propertyName'),
+                          controller: _name,
+                          hint: l10n.t('propertyNameHint'),
+                          textCapitalization: TextCapitalization.words,
+                          validator: (v) => (v ?? '').trim().isEmpty
+                              ? l10n.t('enterPropertyName')
+                              : null,
+                        ),
                       ),
                       Row(
                         children: [
@@ -587,7 +735,7 @@ class _PropertyFormScreenState extends State<PropertyFormScreen> {
                               label: l10n.t('purchasePrice'),
                               controller: _purchasePrice,
                               hint: '0',
-                              prefixText: '$symbol ',
+                              prefixText: '$basicPriceSymbol ',
                               keyboardType: const TextInputType.numberWithOptions(
                                   decimal: true),
                             ),
@@ -598,7 +746,7 @@ class _PropertyFormScreenState extends State<PropertyFormScreen> {
                               label: l10n.t('currentValue'),
                               controller: _currentValue,
                               hint: '0',
-                              prefixText: '$symbol ',
+                              prefixText: '$basicPriceSymbol ',
                               keyboardType: const TextInputType.numberWithOptions(
                                   decimal: true),
                             ),
@@ -634,13 +782,19 @@ class _PropertyFormScreenState extends State<PropertyFormScreen> {
                 ),
                 const SizedBox(height: AppSpacing.md),
 
-                // ---- Location ----
+                // ---- Location (Optional, collapsed by default) ----
                 FadeSlideIn(
                   delay: const Duration(milliseconds: 80),
-                  child: ModuleSection(
+                  child: _CollapsiblePropertySection(
                     title: l10n.t('location'),
+                    optionalLabel: l10n.t('optional'),
                     icon: Icons.place_rounded,
                     accent: const Color(0xFF4383EA),
+                    expanded: _expandedSections
+                        .contains(_PropertyOptionalSection.location),
+                    summary: _locationSummary(),
+                    onToggle: () =>
+                        _toggleSection(_PropertyOptionalSection.location),
                     children: [
                       ModuleField(
                         label: l10n.t('fullAddress'),
@@ -702,13 +856,19 @@ class _PropertyFormScreenState extends State<PropertyFormScreen> {
                 ),
                 const SizedBox(height: AppSpacing.md),
 
-                // ---- Ownership ----
+                // ---- Ownership (Optional, collapsed by default) ----
                 FadeSlideIn(
                   delay: const Duration(milliseconds: 120),
-                  child: ModuleSection(
+                  child: _CollapsiblePropertySection(
                     title: l10n.t('ownership'),
+                    optionalLabel: l10n.t('optional'),
                     icon: Icons.badge_rounded,
                     accent: const Color(0xFF9B6DE0),
+                    expanded: _expandedSections
+                        .contains(_PropertyOptionalSection.ownership),
+                    summary: _ownershipSummary(),
+                    onToggle: () =>
+                        _toggleSection(_PropertyOptionalSection.ownership),
                     children: [
                       ModuleField(
                         label: l10n.t('ownerName'),
@@ -761,13 +921,19 @@ class _PropertyFormScreenState extends State<PropertyFormScreen> {
                 ),
                 const SizedBox(height: AppSpacing.md),
 
-                // ---- Legal ----
+                // ---- Legal details (Optional, collapsed by default) ----
                 FadeSlideIn(
                   delay: const Duration(milliseconds: 160),
-                  child: ModuleSection(
+                  child: _CollapsiblePropertySection(
                     title: l10n.t('legalDetails'),
+                    optionalLabel: l10n.t('optional'),
                     icon: Icons.gavel_rounded,
                     accent: const Color(0xFFF5704A),
+                    expanded: _expandedSections
+                        .contains(_PropertyOptionalSection.legal),
+                    summary: _legalSummary(),
+                    onToggle: () =>
+                        _toggleSection(_PropertyOptionalSection.legal),
                     children: [
                       Row(
                         children: [
@@ -865,13 +1031,19 @@ class _PropertyFormScreenState extends State<PropertyFormScreen> {
                 ),
                 const SizedBox(height: AppSpacing.md),
 
-                // ---- Financial ----
+                // ---- Financial information (Optional, collapsed by default) ----
                 FadeSlideIn(
                   delay: const Duration(milliseconds: 200),
-                  child: ModuleSection(
+                  child: _CollapsiblePropertySection(
                     title: l10n.t('financialInformation'),
+                    optionalLabel: l10n.t('optional'),
                     icon: Icons.payments_rounded,
                     accent: AppColors.success,
+                    expanded: _expandedSections
+                        .contains(_PropertyOptionalSection.financial),
+                    summary: _financialSummary(),
+                    onToggle: () =>
+                        _toggleSection(_PropertyOptionalSection.financial),
                     children: [
                       Row(
                         children: [
@@ -936,50 +1108,19 @@ class _PropertyFormScreenState extends State<PropertyFormScreen> {
                 ),
                 const SizedBox(height: AppSpacing.md),
 
-                // ---- Documents ----
+                // ---- Reminder (Optional, collapsed by default) ----
                 FadeSlideIn(
                   delay: const Duration(milliseconds: 240),
-                  child: ModuleSection(
-                    title: l10n.t('documents'),
-                    icon: Icons.folder_copy_rounded,
-                    accent: const Color(0xFF0891B2),
-                    subtitle: l10n.t('propertyDocumentsSubtitle'),
-                    trailing: ModuleIconButton(
-                      icon: Icons.add_rounded,
-                      size: 34,
-                      tooltip: l10n.t('attach'),
-                      onTap: _addAttachment,
-                    ),
-                    children: [
-                      if (_attachments.isEmpty)
-                        Padding(
-                          padding: const EdgeInsets.symmetric(vertical: 6),
-                          child: Text(
-                            l10n.t('nothingAttachedYet'),
-                            style: AppText.caption
-                                .copyWith(color: palette.textFaint),
-                          ),
-                        )
-                      else
-                        for (var i = 0; i < _attachments.length; i++)
-                          _AttachmentRow(
-                            attachment: _attachments[i],
-                            onRemove: () => setState(() {
-                              _attachments = [..._attachments]..removeAt(i);
-                            }),
-                          ),
-                    ],
-                  ),
-                ),
-                const SizedBox(height: AppSpacing.md),
-
-                // ---- Reminder (Optional) ----
-                FadeSlideIn(
-                  delay: const Duration(milliseconds: 270),
-                  child: ModuleSection(
-                    title: '${l10n.t('reminder')} (${l10n.t('optional')})',
+                  child: _CollapsiblePropertySection(
+                    title: l10n.t('reminder'),
+                    optionalLabel: l10n.t('optional'),
                     icon: Icons.alarm_rounded,
                     accent: AppColors.warning,
+                    expanded: _expandedSections
+                        .contains(_PropertyOptionalSection.reminder),
+                    summary: _reminderSummary(),
+                    onToggle: () =>
+                        _toggleSection(_PropertyOptionalSection.reminder),
                     trailing: _reminderDate != null
                         ? GestureDetector(
                             onTap: _clearReminderDate,
@@ -1063,13 +1204,19 @@ class _PropertyFormScreenState extends State<PropertyFormScreen> {
                 ),
                 const SizedBox(height: AppSpacing.md),
 
-                // ---- Notes ----
+                // ---- Notes (Optional, collapsed by default) ----
                 FadeSlideIn(
                   delay: const Duration(milliseconds: 280),
-                  child: ModuleSection(
+                  child: _CollapsiblePropertySection(
                     title: l10n.t('notes'),
+                    optionalLabel: l10n.t('optional'),
                     icon: Icons.sticky_note_2_rounded,
                     accent: const Color(0xFF64748B),
+                    expanded: _expandedSections
+                        .contains(_PropertyOptionalSection.notes),
+                    summary: _notesSummary(),
+                    onToggle: () =>
+                        _toggleSection(_PropertyOptionalSection.notes),
                     children: [
                       ModuleField(
                         label: l10n.t('customNotes'),
@@ -1092,6 +1239,158 @@ class _PropertyFormScreenState extends State<PropertyFormScreen> {
         label: _isEdit ? l10n.t('saveChanges') : l10n.t('addProperty'),
         busy: _saving,
         onSave: _save,
+      ),
+    );
+  }
+}
+
+/// Collapsible optional section card scoped strictly to [PropertyFormScreen]
+/// so shared [ModuleSection] consumers across other wallets remain untouched.
+class _CollapsiblePropertySection extends StatelessWidget {
+  const _CollapsiblePropertySection({
+    required this.title,
+    required this.optionalLabel,
+    required this.icon,
+    required this.expanded,
+    required this.onToggle,
+    required this.children,
+    this.accent,
+    this.summary,
+    this.trailing,
+  });
+
+  final String title;
+  final String optionalLabel;
+  final IconData icon;
+  final bool expanded;
+  final VoidCallback onToggle;
+  final List<Widget> children;
+  final Color? accent;
+  final String? summary;
+  final Widget? trailing;
+
+  @override
+  Widget build(BuildContext context) {
+    final palette = AppPalette.of(context);
+    final color = accent ?? AppColors.primaryGreen;
+    return LiquidGlass(
+      borderRadius: BorderRadius.circular(AppRadius.card),
+      enableBlur: false,
+      blur: 20,
+      frost: palette.isDark ? 1.05 : 0.72,
+      padding: const EdgeInsets.fromLTRB(16, 14, 14, 14),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Expanded(
+                child: GestureDetector(
+                  behavior: HitTestBehavior.opaque,
+                  onTap: onToggle,
+                  child: Row(
+                    children: [
+                      AdaptiveListIcon(
+                        icon: icon,
+                        accent: color,
+                        size: 38,
+                        iconSize: 19,
+                        radius: 12,
+                      ),
+                      const SizedBox(width: AppSpacing.sm),
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Text(
+                              title,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: AppText.title.copyWith(
+                                color: palette.textPrimary,
+                                fontSize: 15.5,
+                              ),
+                            ),
+                            const SizedBox(height: 2),
+                            if (!expanded && summary != null)
+                              Row(
+                                children: [
+                                  Flexible(
+                                    child: Text(
+                                      summary!,
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: AppText.caption.copyWith(
+                                        color: color,
+                                        fontWeight: FontWeight.w600,
+                                        fontSize: 12,
+                                      ),
+                                    ),
+                                  ),
+                                  Text(
+                                    ' · $optionalLabel',
+                                    style: AppText.caption.copyWith(
+                                      color: palette.textFaint,
+                                      fontSize: 11.5,
+                                    ),
+                                  ),
+                                ],
+                              )
+                            else
+                              Text(
+                                optionalLabel,
+                                style: AppText.caption.copyWith(
+                                  color: palette.textFaint,
+                                  fontSize: 11.5,
+                                ),
+                              ),
+                          ],
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+              if (trailing != null) ...[
+                const SizedBox(width: AppSpacing.xs),
+                trailing!,
+              ],
+              const SizedBox(width: 4),
+              GestureDetector(
+                behavior: HitTestBehavior.opaque,
+                onTap: onToggle,
+                child: Padding(
+                  padding: const EdgeInsets.all(4),
+                  child: AnimatedRotation(
+                    turns: expanded ? 0.5 : 0.0,
+                    duration: const Duration(milliseconds: 220),
+                    curve: Curves.easeOut,
+                    child: Icon(
+                      Icons.keyboard_arrow_down_rounded,
+                      size: 22,
+                      color: palette.textSecondary,
+                    ),
+                  ),
+                ),
+              ),
+            ],
+          ),
+          AnimatedSize(
+            duration: const Duration(milliseconds: 220),
+            curve: Curves.easeOut,
+            alignment: Alignment.topCenter,
+            child: expanded && children.isNotEmpty
+                ? Padding(
+                    padding: const EdgeInsets.only(top: AppSpacing.sm),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: children,
+                    ),
+                  )
+                : const SizedBox(width: double.infinity),
+          ),
+        ],
       ),
     );
   }
@@ -1121,99 +1420,6 @@ class _SaveBar extends StatelessWidget {
       child: SafeArea(
         top: false,
         child: GradientButton(label: label, busy: busy, onTap: onSave),
-      ),
-    );
-  }
-}
-
-/// The photo well at the top of the form: tap to pick, tap the badge to clear.
-class _PhotoPicker extends StatelessWidget {
-  const _PhotoPicker({
-    required this.imagePath,
-    required this.type,
-    required this.onPick,
-    required this.onClear,
-  });
-
-  final String? imagePath;
-  final PropertyType type;
-  final VoidCallback onPick;
-  final VoidCallback onClear;
-
-  @override
-  Widget build(BuildContext context) {
-    final palette = AppPalette.of(context);
-    final l10n = AppLocalizations.of(context);
-    // Path-only check: `existsSync()` was a blocking disk stat run on the UI
-    // thread on every build of this form.
-    final has = imagePath != null && imagePath!.isNotEmpty;
-    return PressableScale(
-      pressedScale: 0.99,
-      child: GestureDetector(
-        onTap: onPick,
-        behavior: HitTestBehavior.opaque,
-        child: Container(
-          height: 168,
-          clipBehavior: Clip.antiAlias,
-          decoration: BoxDecoration(
-            color: palette.surfaceVariant,
-            borderRadius: BorderRadius.circular(AppRadius.card),
-            border: Border.all(color: palette.border),
-          ),
-          child: Stack(
-            fit: StackFit.expand,
-            children: [
-              if (has)
-                WalletMediaImage(
-                  path: imagePath,
-                  fit: BoxFit.cover,
-                  // Preview band is 168px tall — decode to that, not to the
-                  // full camera resolution of the photo just picked.
-                  cacheHeight: context.decodeWidthFor(168),
-                  fallback: const SizedBox.shrink(),
-                )
-              else
-                Center(
-                  child: Column(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      Container(
-                        width: 54,
-                        height: 54,
-                        decoration: BoxDecoration(
-                          shape: BoxShape.circle,
-                          gradient: AppColors.brandGradient,
-                          boxShadow: AppShadows.glow(AppColors.primaryGreen,
-                              opacity: 0.25),
-                        ),
-                        child: const Icon(Icons.add_a_photo_rounded,
-                            color: Colors.white, size: 24),
-                      ),
-                      const SizedBox(height: 10),
-                      Text(l10n.t('addPropertyPhoto'),
-                          style: AppText.subtitle
-                              .copyWith(color: palette.textPrimary)),
-                      const SizedBox(height: 2),
-                      Text(l10n.t('propertyPhotoOptional'),
-                          style: AppText.caption
-                              .copyWith(color: palette.textSecondary)),
-                    ],
-                  ),
-                ),
-              if (has)
-                Positioned(
-                  top: 10,
-                  right: 10,
-                  child: ModuleIconButton(
-                    icon: Icons.close_rounded,
-                    size: 34,
-                    tooltip: l10n.t('removePhoto'),
-                    onTap: onClear,
-                  ),
-                ),
-            ],
-          ),
-        ),
       ),
     );
   }

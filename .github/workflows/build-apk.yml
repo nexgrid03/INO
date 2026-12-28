@@ -100,7 +100,7 @@ jobs:
           fi
 
       - name: Create/update GitHub Release
-        if: steps.check_signing.outputs.publish_release == 'true'
+        if: github.ref == 'refs/heads/main' && steps.check_signing.outputs.publish_release == 'true'
         uses: softprops/action-gh-release@v2
         with:
           tag_name: apk-latest

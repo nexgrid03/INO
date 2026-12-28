@@ -1,21 +1,32 @@
 import 'dart:async';
 import 'dart:developer' as developer;
 
+import 'package:flutter/foundation.dart'
+    show TargetPlatform, defaultTargetPlatform, kIsWeb;
 import 'package:flutter/material.dart';
 
+import '../../l10n/app_localizations.dart';
+import '../../models/scan_confirm_draft.dart';
 import '../../models/scan_models.dart';
+import '../../repositories/document_repository.dart'
+    show StorageQuotaExceededException;
 import '../../services/scan_pdf_service.dart';
+import '../../services/scan_save_service.dart';
+import '../../services/storage_stats_service.dart';
 import '../../theme/app_dimens.dart';
 import '../../theme/app_theme.dart';
-import '../documents/add_document_screen.dart';
+import '../../widgets/common/ino_loader.dart';
+import '../../widgets/common/save_consent_sheet.dart';
+import '../../widgets/wallet/wallet_grid.dart' show localizedWalletName;
+import '../documents/document_upload_success_screen.dart';
+import '../shell/shell_controller.dart';
 import 'ocr_processing_screen.dart';
 import 'ocr_result_screen.dart';
 import 'scan_review_screen.dart';
 import 'scan_wallet_screen.dart';
 import 'scanner_screen.dart';
-import '../../widgets/common/ino_loader.dart';
 
-/// The outcome handed back to whoever launched the scan flow.
+/// The outcome handed back to callers that invoke [ScanFlowScreen] directly.
 class ScanFlowResult {
   const ScanFlowResult({this.imagePath, this.pages, this.ocr, this.wallet});
 
@@ -27,12 +38,10 @@ class ScanFlowResult {
   /// The raw page image paths for multi-page captures.
   final List<String>? pages;
 
-  /// The confirmed OCR extraction, used to auto-fill Add Document (null when OCR
-  /// produced nothing usable and the user chose to enter details manually).
+  /// The confirmed OCR extraction (null when OCR produced nothing usable).
   final OcrResult? ocr;
 
-  /// The wallet the user picked in the "Choose Wallet" step (null when the flow
-  /// was launched from a wallet that had already answered the question).
+  /// The wallet the user picked in the "Choose Wallet" step.
   final String? wallet;
 }
 
@@ -40,21 +49,9 @@ class ScanFlowResult {
 // so it does not appear in this enum.
 enum _Stage { scanner, review, processing, result, wallet }
 
-/// Orchestrates the Scan flow: capture → crop (manual) → review → OCR →
-/// confirm → wallet → continue.
-///
-/// **Capture is always manual**: the in-app camera ([ScannerScreen]) opens
-/// so the user frames and captures the document with a deliberate shutter
-/// press. The [DocumentCropEditor] then opens immediately so the user can
-/// drag the four corner handles to apply a perspective-correct crop.
-///
-/// Multi-page scans are reviewed as a carousel (copy modes apply to every
-/// page), OCR runs on the FIRST page, and the pages are assembled into a
-/// single PDF that Add Document saves to the vault.
-///
-/// After the details are confirmed the flow asks **which wallet** the document
-/// belongs in ([ScanWalletScreen]) - unless [initialWallet] already answers it
-/// (a scan started from inside a wallet).
+/// Orchestrates the Scan flow: capture → review → OCR → Choose Wallet →
+/// wallet-specific Confirm Details → direct save (consent, upload/PDF,
+/// wallet-specific record, biometric protection, expiry reminder, success).
 class ScanFlowScreen extends StatefulWidget {
   const ScanFlowScreen({super.key, this.initialWallet});
 
@@ -71,16 +68,52 @@ class _ScanFlowScreenState extends State<ScanFlowScreen> {
   String? _capturePath;
   List<String>? _pages;
   OcrResult? _ocr;
+  String? _selectedWallet;
 
-  bool _building = false; // assembling the multi-page PDF on final continue
+  // Shared values preserved when the user switches wallets.
+  String? _sharedName;
+  List<String>? _sharedTags;
+  String? _sharedNotes;
+
+  // Temp files created strictly within this scan session; cleaned up on
+  // abandoned scan or after a successful Card save (never on wallet switch or
+  // failed save retry).
+  final Set<String> _sessionTempPaths = {};
+
+  bool _building = false; // assembling multi-page PDF on legacy path
+  bool _saving = false; // direct save in flight from Confirm Details
+  bool _consenting = false; // double-tap guard around consent sheet
+  bool _savedSuccessfully = false;
 
   bool get _isMulti => (_pages?.length ?? 0) > 1;
 
   @override
   void initState() {
     super.initState();
-    // Always start with the in-app manual camera — no auto-detection / ML Kit.
+    _selectedWallet = widget.initialWallet;
     _stage = _Stage.scanner;
+  }
+
+  @override
+  void dispose() {
+    if (!_savedSuccessfully && _sessionTempPaths.isNotEmpty) {
+      unawaited(ScanSessionCleanup.cleanup(List<String>.from(_sessionTempPaths)));
+    }
+    super.dispose();
+  }
+
+  void _trackPath(String? path) {
+    final p = path?.trim();
+    if (p != null && p.isNotEmpty) {
+      _sessionTempPaths.add(p);
+    }
+  }
+
+  void _trackPaths(Iterable<String>? paths) {
+    if (paths == null) return;
+    for (final p in paths) {
+      _trackPath(p);
+    }
   }
 
   void _go(_Stage stage) => setState(() => _stage = stage);
@@ -96,6 +129,7 @@ class _ScanFlowScreenState extends State<ScanFlowScreen> {
 
   /// Maps the system back gesture to the previous stage (instead of exiting).
   void _back() {
+    if (_saving) return;
     switch (_stage) {
       case _Stage.scanner:
         _exit(null);
@@ -117,31 +151,198 @@ class _ScanFlowScreenState extends State<ScanFlowScreen> {
   /// A minimal, low-confidence result so the user can still file the document
   /// manually when OCR fails or the document is unsupported.
   OcrResult get _manualFallback => const OcrResult(
-    documentName: '',
-    detectedType: 'Document',
-    suggestedWallet: 'Document Wallet',
-    category: 'Other',
-    confidence: DetectionConfidence.low,
-  );
+        documentName: '',
+        detectedType: 'Document',
+        suggestedWallet: 'Document Wallet',
+        category: 'Other',
+        confidence: DetectionConfidence.low,
+      );
 
-  /// Details confirmed. In the new flow, wallet has already been chosen (or
-  /// pre-selected), so go straight to the finish.
+  /// Legacy continue handler (used only if Confirm Details is invoked without
+  /// direct save).
   void _detailsConfirmed(OcrResult confirmed) {
     _ocr = confirmed;
     unawaited(_finish(confirmed, wallet: confirmed.suggestedWallet));
   }
 
-  /// The user picked a wallet: it becomes the document's destination, overriding
-  /// whatever OCR suggested. Then we go to the result details screen to fill
-  /// the details.
+  /// The user picked a wallet: update destination without discarding scanned
+  /// pages, temp files, or shared values (name, tags, notes).
   void _walletChosen(String wallet) {
     final confirmed = (_ocr ?? _manualFallback).copyWith(
       suggestedWallet: wallet,
     );
     setState(() {
+      _selectedWallet = wallet;
       _ocr = confirmed;
     });
     _go(_Stage.result);
+  }
+
+  String _consentWhatFor(AppLocalizations l10n, ScanConfirmDraft draft) {
+    if (draft.isCard) return l10n.t('thisCard');
+    switch (draft.walletKind) {
+      case ScanWalletKind.property:
+        return l10n.t('thisProperty');
+      case ScanWalletKind.investment:
+        return l10n.t('thisInvestment');
+      default:
+        return l10n.t('thisDocument');
+    }
+  }
+
+  Future<void> _saveDraft(ScanConfirmDraft draft) async {
+    if (_saving || _consenting) return;
+    final l10n = AppLocalizations.of(context);
+
+    _consenting = true;
+    final bool agreed;
+    try {
+      agreed = await showDataConsentSheet(
+        context,
+        what: _consentWhatFor(l10n, draft),
+      );
+    } finally {
+      _consenting = false;
+    }
+    if (!agreed || !mounted) return;
+
+    setState(() => _saving = true);
+    try {
+      final outcome = await ScanSaveService.instance.save(
+        draft: draft,
+        imagePath: _capturePath,
+        pages: _pages,
+        sessionTempPaths: _sessionTempPaths,
+      );
+      if (!mounted) return;
+      _savedSuccessfully = true;
+
+      final walletLabel = localizedWalletName(l10n, outcome.walletName);
+      await Navigator.of(context).pushReplacement(
+        PageRouteBuilder(
+          pageBuilder: (_, _, _) => DocumentUploadSuccessScreen(
+            documentName: outcome.displayName,
+            walletLabel: walletLabel,
+            encrypted: outcome.encrypted,
+          ),
+          transitionsBuilder: (_, animation, _, child) =>
+              FadeTransition(opacity: animation, child: child),
+          transitionDuration: const Duration(milliseconds: 320),
+        ),
+      );
+    } on StorageQuotaExceededException {
+      if (!mounted) return;
+      setState(() => _saving = false);
+      final usage = await StorageStatsService.instance.load();
+      if (mounted) await _showStorageFullDialog(usage);
+    } catch (e) {
+      if (!mounted) return;
+      setState(() => _saving = false);
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            l10n.t('saveFailedDetail').replaceAll('{e}', '$e'),
+          ),
+          behavior: SnackBarBehavior.floating,
+          backgroundColor: AppColors.critical,
+        ),
+      );
+    }
+  }
+
+  Future<void> _showStorageFullDialog(StorageUsage usage) async {
+    final l10n = AppLocalizations.of(context);
+    final palette = AppPalette.of(context);
+
+    await showDialog<void>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        backgroundColor: palette.surface,
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(AppRadius.card),
+          side: BorderSide(color: palette.border),
+        ),
+        title: Row(
+          children: [
+            Container(
+              padding: const EdgeInsets.all(8),
+              decoration: BoxDecoration(
+                color: Colors.amber.withValues(alpha: 0.15),
+                borderRadius: BorderRadius.circular(AppRadius.chip),
+              ),
+              child: const Icon(
+                Icons.warning_amber_rounded,
+                color: Colors.amber,
+                size: 24,
+              ),
+            ),
+            const SizedBox(width: 12),
+            Expanded(
+              child: Text(
+                l10n.t('storageLimitReached'),
+                style: AppText.title.copyWith(color: palette.textPrimary),
+              ),
+            ),
+          ],
+        ),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(
+              l10n.t('storageFullWarning'),
+              style: AppText.body.copyWith(color: palette.textSecondary),
+            ),
+            const SizedBox(height: 12),
+            Container(
+              padding: const EdgeInsets.all(12),
+              decoration: BoxDecoration(
+                color: palette.surfaceVariant,
+                borderRadius: BorderRadius.circular(AppRadius.card),
+              ),
+              child: Row(
+                children: [
+                  Icon(
+                    Icons.storage_rounded,
+                    size: 18,
+                    color: palette.textSecondary,
+                  ),
+                  const SizedBox(width: 8),
+                  Text(
+                    '${usage.usedLabel} / ${usage.quotaLabel} (${usage.percent}%)',
+                    style: AppText.caption.copyWith(
+                      fontWeight: FontWeight.w600,
+                      color: palette.textPrimary,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ],
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(ctx).pop(),
+            child: Text(
+              l10n.t('cancel'),
+              style: TextStyle(color: palette.textSecondary),
+            ),
+          ),
+          FilledButton(
+            style: FilledButton.styleFrom(
+              backgroundColor: AppColors.primaryGreen,
+              foregroundColor: Colors.white,
+            ),
+            onPressed: () {
+              Navigator.of(ctx).pop();
+              ShellController.tab.value = 1;
+              Navigator.of(context).popUntil((r) => r.isFirst);
+            },
+            child: Text(l10n.t('manageDocuments')),
+          ),
+        ],
+      ),
+    );
   }
 
   /// Final continue: multi-page scans are assembled into ONE PDF (falling back
@@ -149,10 +350,12 @@ class _ScanFlowScreenState extends State<ScanFlowScreen> {
   Future<void> _finish(OcrResult confirmed, {String? wallet}) async {
     if (_building) return;
     var filePath = _capturePath;
-    if (_isMulti && (filePath == null || !filePath.toLowerCase().endsWith('.pdf'))) {
+    if (_isMulti &&
+        (filePath == null || !filePath.toLowerCase().endsWith('.pdf'))) {
       setState(() => _building = true);
       try {
         filePath = await ScanPdfService.instance.buildPdf(_pages!);
+        _trackPath(filePath);
       } catch (e) {
         developer.log(
           'PDF assembly failed, saving first page: $e',
@@ -163,7 +366,15 @@ class _ScanFlowScreenState extends State<ScanFlowScreen> {
       if (!mounted) return;
       setState(() => _building = false);
     }
-    _exit(ScanFlowResult(imagePath: filePath, pages: _pages, ocr: confirmed, wallet: wallet));
+    _savedSuccessfully = true;
+    _exit(
+      ScanFlowResult(
+        imagePath: filePath,
+        pages: _pages,
+        ocr: confirmed,
+        wallet: wallet,
+      ),
+    );
   }
 
   @override
@@ -189,6 +400,7 @@ class _ScanFlowScreenState extends State<ScanFlowScreen> {
         return ScannerScreen(
           onClose: () => _exit(null),
           onCaptured: (path) {
+            _trackPath(path);
             setState(() {
               _capturePath = path;
               _pages = [path];
@@ -196,6 +408,8 @@ class _ScanFlowScreenState extends State<ScanFlowScreen> {
             });
           },
           onCompleted: (pdfPath, pages) {
+            _trackPath(pdfPath);
+            _trackPaths(pages);
             setState(() {
               _capturePath = pdfPath;
               _pages = pages;
@@ -211,7 +425,10 @@ class _ScanFlowScreenState extends State<ScanFlowScreen> {
           onRetake: _recapture,
           onAddPage: () async {
             if (!mounted) return;
+            final isAndroid =
+                !kIsWeb && defaultTargetPlatform == TargetPlatform.android;
             String? newPage;
+            List<String>? newPages;
             await Navigator.of(context).push(
               MaterialPageRoute(
                 builder: (ctx) => ScannerScreen(
@@ -227,7 +444,11 @@ class _ScanFlowScreenState extends State<ScanFlowScreen> {
                     }
                   },
                   onCompleted: (pdf, pages) {
-                    newPage = pages.isNotEmpty ? pages.last : pdf;
+                    if (isAndroid && pages.isNotEmpty) {
+                      newPages = List<String>.from(pages);
+                    } else {
+                      newPage = pages.isNotEmpty ? pages.last : pdf;
+                    }
                     if (ctx.mounted && Navigator.of(ctx).canPop()) {
                       Navigator.of(ctx).pop();
                     }
@@ -235,7 +456,17 @@ class _ScanFlowScreenState extends State<ScanFlowScreen> {
                 ),
               ),
             );
-            if (newPage != null && mounted) {
+            if (isAndroid &&
+                newPages != null &&
+                newPages!.isNotEmpty &&
+                mounted) {
+              _trackPaths(newPages);
+              setState(() {
+                _pages = [...?_pages, ...newPages!];
+                _capturePath = newPages!.last;
+              });
+            } else if (newPage != null && mounted) {
+              _trackPath(newPage);
               setState(() {
                 _pages = [...?_pages, newPage!];
                 _capturePath = newPage;
@@ -245,6 +476,7 @@ class _ScanFlowScreenState extends State<ScanFlowScreen> {
           onContinue: (editedPath) {
             // Use the edited image (crop / rotate / copy mode) for OCR + save.
             if (editedPath != null) {
+              _trackPath(editedPath);
               _capturePath = editedPath;
               _pages = [editedPath];
             }
@@ -252,6 +484,7 @@ class _ScanFlowScreenState extends State<ScanFlowScreen> {
           },
           onContinueAll: (processedPages) {
             // Copy mode applied to every page; OCR reads the first page.
+            _trackPaths(processedPages);
             _pages = processedPages;
             _capturePath = processedPages.first;
             _go(_Stage.processing);
@@ -268,6 +501,7 @@ class _ScanFlowScreenState extends State<ScanFlowScreen> {
           onResult: (result) {
             _ocr = result;
             if (widget.initialWallet != null) {
+              _selectedWallet = widget.initialWallet;
               _go(_Stage.result);
             } else {
               _go(_Stage.wallet);
@@ -277,6 +511,7 @@ class _ScanFlowScreenState extends State<ScanFlowScreen> {
           onFailed: () {
             _ocr = _manualFallback;
             if (widget.initialWallet != null) {
+              _selectedWallet = widget.initialWallet;
               _go(_Stage.result);
             } else {
               _go(_Stage.wallet);
@@ -284,16 +519,33 @@ class _ScanFlowScreenState extends State<ScanFlowScreen> {
           },
         );
       case _Stage.result:
+        final effectiveWallet = _selectedWallet ??
+            widget.initialWallet ??
+            (_ocr ?? _manualFallback).suggestedWallet;
         return OcrResultScreen(
           result: _ocr ?? _manualFallback,
-          destinationWallet: widget.initialWallet ?? (_ocr ?? _manualFallback).suggestedWallet,
-          onClose: () => widget.initialWallet != null ? _go(_Stage.review) : _go(_Stage.wallet),
+          destinationWallet: effectiveWallet,
+          saving: _saving,
+          initialSharedName: _sharedName,
+          initialSharedTags: _sharedTags,
+          initialSharedNotes: _sharedNotes,
+          onSharedValuesChanged: (name, tags, notes) {
+            _sharedName = name;
+            _sharedTags = tags;
+            _sharedNotes = notes;
+          },
+          onChangeWallet: () => _go(_Stage.wallet),
+          onClose: () => widget.initialWallet != null
+              ? _go(_Stage.review)
+              : _go(_Stage.wallet),
           onRetake: _recapture,
           onContinue: _detailsConfirmed,
+          onSaveDraft: _saveDraft,
         );
       case _Stage.wallet:
         return ScanWalletScreen(
-          suggestedWallet: (_ocr ?? _manualFallback).suggestedWallet,
+          suggestedWallet:
+              _selectedWallet ?? (_ocr ?? _manualFallback).suggestedWallet,
           onBack: () => _go(_Stage.review),
           onSelected: _walletChosen,
         );
@@ -327,16 +579,14 @@ class _BuildingPdf extends StatelessWidget {
   }
 }
 
-/// Launches the Scan flow and, on completion, continues to Add Document with the
-/// captured file attached and the form **auto-filled** from the confirmed OCR
-/// extraction.
+/// Launches the Scan flow. Saving happens directly from Confirm Details
+/// (wallet-specific fields, consent, upload/PDF, biometric protection, expiry
+/// reminders, and upload success screen).
 Future<void> launchScanFlow(
   BuildContext context, {
   String? initialWallet,
 }) async {
-  final result = await Navigator.of(context).push<ScanFlowResult>(
-    // Rises from the bottom like a camera opening - a full-screen sheet that
-    // slides up on an easeOutCubic curve rather than the default push.
+  await Navigator.of(context).push<ScanFlowResult>(
     PageRouteBuilder<ScanFlowResult>(
       transitionDuration: const Duration(milliseconds: 350),
       reverseTransitionDuration: const Duration(milliseconds: 280),
@@ -355,20 +605,6 @@ Future<void> launchScanFlow(
           child: child,
         );
       },
-    ),
-  );
-  if (result == null || !context.mounted) return;
-
-  await Navigator.of(context).push(
-    MaterialPageRoute(
-      builder: (_) => AddDocumentScreen(
-        // The wallet the user chose in the flow wins; otherwise the wallet the
-        // scan was launched from.
-        initialWallet: result.wallet ?? initialWallet,
-        initialFilePath: result.imagePath,
-        initialPages: result.pages,
-        prefill: result.ocr,
-      ),
     ),
   );
 }

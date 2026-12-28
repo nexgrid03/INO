@@ -490,6 +490,16 @@ class VaultCrypto extends ChangeNotifier {
 
   /// Replaces the vault key with one derived from [passphrase].
   Future<bool> resetPassphrase(String passphrase) async {
+    final store = PasswordStore.instance;
+
+    if (store.hydratedWhileLocked || store.hasSealedEntries) {
+      developer.log(
+        'Passphrase reset refused: password store contains unverified sealed entries',
+        name: 'vault',
+      );
+      return false;
+    }
+
     return recoverAndResetPassphrase(passphrase);
   }
 
